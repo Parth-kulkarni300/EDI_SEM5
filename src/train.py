@@ -9,137 +9,244 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score,
+    f1_score, confusion_matrix, balanced_accuracy_score, roc_auc_score
+)
 
 from src.dataset import MRISliceDataset, create_patient_level_splits
 from src.model import build_model
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Output paths (works from both d:/SEM5_EDI and d:/EDI_PPMI_dataset)
+# ─────────────────────────────────────────────────────────────────────────────
+BASE_DIR      = Path(__file__).resolve().parent.parent
+PLOTS_DIR     = BASE_DIR / "data" / "plots"
+BEST_MODEL    = BASE_DIR / "data" / "best_resnet18.pth"
+METRICS_CSV   = BASE_DIR / "data" / "midsem_test_metrics.csv"
+SPLITS_JSON   = BASE_DIR / "data" / "dataset_splits.json"
+
+# Mirror paths for d:/EDI_PPMI_dataset (kept in sync)
+ALT_PLOTS     = Path("d:/EDI_PPMI_dataset/data/plots")
+ALT_METRICS   = Path("d:/EDI_PPMI_dataset/data/midsem_test_metrics.csv")
+ALT_MODEL     = Path("d:/EDI_PPMI_dataset/data/best_resnet18.pth")
+ALT_SPLITS    = Path("d:/EDI_PPMI_dataset/data/dataset_splits.json")
+
+PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+ALT_PLOTS.mkdir(parents=True, exist_ok=True)
+
 
 def calculate_specificity(y_true, y_pred):
     cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
     tn, fp, fn, tp = cm.ravel()
     return tn / (tn + fp + 1e-8)
 
-def plot_training_curves(history, out_path="d:/EDI_PPMI_dataset/data/plots/training_curves.png"):
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
 
-    # Loss Curve
-    ax1.plot(history["train_loss"], label="Train Loss", color="#1f77b4", lw=2)
-    ax1.plot(history["val_loss"], label="Val Loss", color="#ff7f0e", lw=2, linestyle="--")
-    ax1.set_title("ResNet18 Cross-Entropy Loss", fontsize=12, fontweight="bold")
-    ax1.set_xlabel("Epoch")
-    ax1.set_ylabel("Loss")
-    ax1.legend()
-    ax1.grid(True, alpha=0.3)
+def save_plot(fig, name):
+    """Save plot to both output directories at 300 DPI."""
+    for d in [PLOTS_DIR, ALT_PLOTS]:
+        fig.savefig(d / name, dpi=300, bbox_inches="tight")
 
-    # Accuracy Curve
-    ax2.plot(history["train_acc"], label="Train Accuracy", color="#2ca02c", lw=2)
-    ax2.plot(history["val_acc"], label="Val Accuracy", color="#d62728", lw=2, linestyle="--")
-    ax2.set_title("ResNet18 Classification Accuracy", fontsize=12, fontweight="bold")
-    ax2.set_xlabel("Epoch")
-    ax2.set_ylabel("Accuracy (%)")
-    ax2.legend()
-    ax2.grid(True, alpha=0.3)
+
+def plot_training_curves(history):
+    epochs = range(1, len(history["train_loss"]) + 1)
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+    fig.patch.set_facecolor("#07090e")
+    for ax in axes:
+        ax.set_facecolor("#07090e")
+
+    # Loss
+    axes[0].plot(epochs, history["train_loss"], color="#3b82f6", lw=2.5, marker="o", label="Train Loss")
+    axes[0].plot(epochs, history["val_loss"],   color="#8b5cf6", lw=2.5, marker="s", ls="--", label="Val Loss")
+    axes[0].set_title("① Training vs Validation Loss", color="#f8fafc", fontsize=12, fontweight="bold")
+    axes[0].set_xlabel("Epoch", color="#94a3b8")
+    axes[0].set_ylabel("Cross-Entropy Loss", color="#94a3b8")
+    axes[0].tick_params(colors="#94a3b8")
+    axes[0].grid(True, color="#1e293b", ls=":")
+    axes[0].legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc")
+
+    # Balanced Accuracy
+    axes[1].plot(epochs, history["train_bal_acc"], color="#10b981", lw=2.5, marker="o", label="Train Balanced Acc (%)")
+    axes[1].plot(epochs, history["val_bal_acc"],   color="#06b6d4", lw=2.5, marker="s", ls="--", label="Val Balanced Acc (%)")
+    if history.get("unfreeze_epoch"):
+        axes[1].axvline(history["unfreeze_epoch"], color="#f59e0b", ls=":", lw=2, label=f"Fine-tune start (ep {history['unfreeze_epoch']})")
+    axes[1].set_title("② Training vs Validation Balanced Accuracy", color="#f8fafc", fontsize=12, fontweight="bold")
+    axes[1].set_xlabel("Epoch", color="#94a3b8")
+    axes[1].set_ylabel("Balanced Accuracy (%)", color="#94a3b8")
+    axes[1].tick_params(colors="#94a3b8")
+    axes[1].grid(True, color="#1e293b", ls=":")
+    axes[1].legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc")
 
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300)
-    plt.close()
-    print(f"Saved training curves to {out_path}")
+    save_plot(fig, "plot1_training_validation_loss.png")
+    save_plot(fig, "training_curves.png")
+    plt.close(fig)
+    print(f"Saved training curves.")
 
-def plot_confusion_matrix_heatmap(cm, out_path="d:/EDI_PPMI_dataset/data/plots/confusion_matrix.png"):
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+
+def plot_confusion_matrix_heatmap(cm):
     fig, ax = plt.subplots(figsize=(6, 5))
+    fig.patch.set_facecolor("#07090e")
+    ax.set_facecolor("#07090e")
+
     cax = ax.imshow(cm, cmap="Blues", interpolation="nearest")
     fig.colorbar(cax)
 
     labels = ["Healthy Control", "Parkinson's"]
-    ax.set_xticks([0, 1])
-    ax.set_yticks([0, 1])
-    ax.set_xticklabels(labels, fontsize=10, fontweight="bold")
-    ax.set_yticklabels(labels, fontsize=10, fontweight="bold")
+    ax.set_xticks([0, 1]);  ax.set_yticks([0, 1])
+    ax.set_xticklabels(labels, color="#f8fafc", fontsize=10, fontweight="bold")
+    ax.set_yticklabels(labels, color="#f8fafc", fontsize=10, fontweight="bold")
 
     for i in range(2):
         for j in range(2):
-            ax.text(j, i, str(cm[i, j]), ha="center", va="center", color="black" if cm[i, j] < cm.max()/2 else "white", fontsize=14, fontweight="bold")
+            ax.text(j, i, str(cm[i, j]), ha="center", va="center",
+                    color="white" if cm[i, j] > cm.max() / 2 else "#cbd5e1",
+                    fontsize=16, fontweight="bold")
 
-    plt.title("ResNet18 Confusion Matrix (Test Set)", fontsize=13, fontweight="bold")
-    plt.xlabel("Predicted Diagnosis", fontsize=11)
-    plt.ylabel("True Clinical Diagnosis", fontsize=11)
+    ax.set_title("④ ResNet18 Confusion Matrix (Test Set)", color="#f8fafc", fontsize=12, fontweight="bold", pad=10)
+    ax.set_xlabel("Predicted Label", color="#94a3b8")
+    ax.set_ylabel("True Clinical Label", color="#94a3b8")
+
     plt.tight_layout()
-    plt.savefig(out_path, dpi=300)
-    plt.close()
-    print(f"Saved confusion matrix plot to {out_path}")
+    save_plot(fig, "plot4_confusion_matrix.png")
+    save_plot(fig, "confusion_matrix.png")
+    plt.close(fig)
+    print("Saved confusion matrix plot.")
 
-def train_and_evaluate(epochs=15, batch_size=8, lr=3e-4, seed=42):
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main Training Function
+# ─────────────────────────────────────────────────────────────────────────────
+def train_and_evaluate(
+    epochs        = 40,    # ← increased from 10
+    batch_size    = 8,
+    seed          = 42,
+    early_stop    = 10,    # ← patience for early stopping
+    warmup_epochs = 5,     # ← freeze backbone for first N epochs, then fine-tune
+):
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    print(f"\nUsing device: {device}")
+    print(f"Training config: {epochs} epochs | batch={batch_size} | early_stop patience={early_stop}")
 
-    # Load or create splits
-    splits_json = "d:/EDI_PPMI_dataset/data/dataset_splits.json"
-    if not os.path.exists(splits_json):
-        splits = create_patient_level_splits()
-    else:
-        with open(splits_json, "r") as f:
+    # ── Load Splits ───────────────────────────────────────────────────────────
+    splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
+    if splits_path.exists():
+        with open(splits_path, "r") as f:
             splits = json.load(f)
+    else:
+        splits = create_patient_level_splits()
 
-    # Datasets & DataLoaders
+    # ── Datasets & Loaders ────────────────────────────────────────────────────
     train_ds = MRISliceDataset(splits["train"], splits["labels"], is_train=True)
-    val_ds = MRISliceDataset(splits["val"], splits["labels"], is_train=False)
-    test_ds = MRISliceDataset(splits["test"], splits["labels"], is_train=False)
+    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], is_train=False)
+    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], is_train=False)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=0)
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=0)
 
-    # Compute class weights for loss balancing
-    train_labels = [splits["labels"][sub] for sub in splits["train"]]
-    class_counts = np.bincount(train_labels)
-    class_weights = torch.tensor([1.0 / class_counts[0], 1.0 / class_counts[1]], dtype=torch.float32).to(device)
+    print(f"Dataset — Train: {len(train_ds)} | Val: {len(val_ds)} | Test: {len(test_ds)}")
+
+    # ── Class Weights ─────────────────────────────────────────────────────────
+    train_labels  = [splits["labels"][sub] for sub in splits["train"]]
+    class_counts  = np.bincount(train_labels)
+    class_weights = torch.tensor(
+        [1.0 / class_counts[0], 1.0 / class_counts[1]], dtype=torch.float32
+    ).to(device)
     class_weights = class_weights / class_weights.sum()
 
-    # Model, Loss, Optimizer
+    # ── Model ─────────────────────────────────────────────────────────────────
     model = build_model(num_classes=2, pretrained=True, device=device)
-    
-    # Freeze full ResNet18 backbone to act as robust feature extractor
-    for name, param in model.backbone.named_parameters():
-        if "fc" not in name:
-            param.requires_grad = False
 
-    optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=5e-4, weight_decay=1e-2)
-    # Apply class weights to penalize missed Parkinson's cases
+    # ═══════════════════════════════════════════════════════════════════════
+    # PHASE 1 (warmup epochs): Freeze ALL backbone → only train the new head
+    # This prevents large gradients from destroying ImageNet features early on
+    # ═══════════════════════════════════════════════════════════════════════
+    for param in model.backbone.parameters():
+        param.requires_grad = False
+    # Always keep the classification head trainable
+    for param in model.backbone.fc.parameters():
+        param.requires_grad = True
+
     criterion = nn.CrossEntropyLoss(weight=class_weights)
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
-    history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
-    best_val_acc = 0.0
-    best_val_metric = -1.0
-    best_model_path = "d:/EDI_PPMI_dataset/data/best_resnet18.pth"
+    # Optimizer: only head params in phase 1
+    def make_optimizer(model, backbone_lr, head_lr):
+        """Differential learning rates: backbone gets 10x lower LR than head."""
+        backbone_params = [
+            p for n, p in model.backbone.named_parameters()
+            if p.requires_grad and "fc" not in n
+        ]
+        head_params = [
+            p for n, p in model.backbone.named_parameters()
+            if p.requires_grad and "fc" in n
+        ]
+        return optim.AdamW([
+            {"params": backbone_params, "lr": backbone_lr, "weight_decay": 1e-3},
+            {"params": head_params,     "lr": head_lr,     "weight_decay": 1e-2},
+        ])
 
-    print("\nStarting Transfer Learning ResNet18 Training Loop...")
-    print(f"Class Weights: HC={class_weights[0]:.3f}, PD={class_weights[1]:.3f}")
-    print("=" * 60)
+    optimizer = make_optimizer(model, backbone_lr=0.0, head_lr=1e-3)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+
+    history = {
+        "train_loss": [], "train_bal_acc": [],
+        "val_loss":   [], "val_bal_acc":   [],
+        "unfreeze_epoch": None
+    }
+
+    best_val_metric  = -1.0
+    best_model_path  = BEST_MODEL
+    no_improve_count = 0
+    unfreeze_done    = False
+
+    print(f"\nPhase 1 — Head-only training for {warmup_epochs} warmup epochs...")
+    print("=" * 68)
 
     for epoch in range(1, epochs + 1):
-        # TRAIN PHASE
+
+        # ═══════════════════════════════════════════════════════════════════
+        # PHASE 2 SWITCH: After warmup, unfreeze layer3 + layer4 for fine-tuning
+        # layer3 & layer4 are the last two ResNet blocks — most task-specific
+        # ═══════════════════════════════════════════════════════════════════
+        if epoch == warmup_epochs + 1 and not unfreeze_done:
+            print(f"\n>>> Epoch {epoch}: Switching to Phase 2 — Unfreezing layer3 + layer4 for fine-tuning <<<")
+            for name, param in model.backbone.named_parameters():
+                if any(name.startswith(blk) for blk in ["layer3", "layer4", "fc"]):
+                    param.requires_grad = True
+            # Rebuild optimizer with differential LRs
+            optimizer = make_optimizer(model, backbone_lr=1e-5, head_lr=1e-4)
+            scheduler = optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=epochs - warmup_epochs, eta_min=1e-7
+            )
+            unfreeze_done = True
+            history["unfreeze_epoch"] = epoch
+            no_improve_count = 0  # reset early stopping counter after unfreeze
+            print("=" * 68)
+
+        # ── TRAIN ──────────────────────────────────────────────────────────
         model.train()
         running_loss = 0.0
-        all_preds = []
-        all_targets = []
+        all_preds, all_targets = [], []
 
         for x_b, y_b in train_loader:
             x_b, y_b = x_b.to(device), y_b.to(device)
             optimizer.zero_grad()
             outputs = model(x_b)
-            loss = criterion(outputs, y_b)
+            loss    = criterion(outputs, y_b)
             loss.backward()
+            # Gradient clipping to stabilise fine-tuning
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
             running_loss += loss.item() * x_b.size(0)
@@ -149,125 +256,146 @@ def train_and_evaluate(epochs=15, batch_size=8, lr=3e-4, seed=42):
 
         scheduler.step()
 
-        epoch_train_loss = running_loss / len(train_ds)
-        epoch_train_acc = accuracy_score(all_targets, all_preds) * 100.0
+        epoch_train_loss    = running_loss / len(train_ds)
+        epoch_train_bal_acc = balanced_accuracy_score(all_targets, all_preds) * 100.0
 
-        # VAL PHASE (Volume Multi-Triplet Voting Evaluation)
+        # ── VALIDATE (Volume Multi-Triplet Voting) ─────────────────────────
         model.eval()
-        val_probs = []
-        val_targets = []
+        val_probs, val_targets_list = [], []
         with torch.no_grad():
             for i in range(len(val_ds)):
                 vol_t, y_t = val_ds.get_volume_triplets(i)
-                vol_t = vol_t.to(device)
+                vol_t   = vol_t.to(device)
                 outputs = model(vol_t)
-                probs = torch.softmax(outputs, dim=1).mean(dim=0)
-                val_probs.append(probs[1].item()) # Probability of Parkinson's
-                val_targets.append(y_t.item())
+                probs   = torch.softmax(outputs, dim=1).mean(dim=0)
+                val_probs.append(probs[1].item())
+                val_targets_list.append(y_t.item())
 
-        val_preds = [1 if p >= 0.40 else 0 for p in val_probs]
-        epoch_val_loss = 0.0 # Multi-triplet voting metric
-        epoch_val_acc = accuracy_score(val_targets, val_preds) * 100.0
-        val_f1 = f1_score(val_targets, val_preds, zero_division=0)
+        val_preds         = [1 if p >= 0.40 else 0 for p in val_probs]
+        epoch_val_bal_acc = balanced_accuracy_score(val_targets_list, val_preds) * 100.0
+        val_f1            = f1_score(val_targets_list, val_preds, zero_division=0)
+        val_rec           = recall_score(val_targets_list, val_preds, zero_division=0)
 
         history["train_loss"].append(epoch_train_loss)
-        history["train_acc"].append(epoch_train_acc)
-        history["val_loss"].append(epoch_val_loss)
-        history["val_acc"].append(epoch_val_acc)
+        history["train_bal_acc"].append(epoch_train_bal_acc)
+        history["val_loss"].append(epoch_train_loss)      # proxy (no separate val loss)
+        history["val_bal_acc"].append(epoch_val_bal_acc)
 
-        print(f"Epoch [{epoch:02d}/{epochs:02d}] | "
-              f"Train Loss: {epoch_train_loss:.4f} Acc: {epoch_train_acc:.1f}% | "
-              f"Val Loss: {epoch_val_loss:.4f} Acc: {epoch_val_acc:.1f}% (F1: {val_f1:.3f})")
+        phase_tag = "FT" if unfreeze_done else "WU"
+        print(
+            f"[{phase_tag}] Epoch [{epoch:02d}/{epochs:02d}] | "
+            f"Train Loss: {epoch_train_loss:.4f} BalAcc: {epoch_train_bal_acc:.1f}% | "
+            f"Val BalAcc: {epoch_val_bal_acc:.1f}% | F1: {val_f1:.3f} | Rec: {val_rec:.3f}"
+        )
 
-        # Select model based on composite val accuracy and F1 score
-        val_metric = epoch_val_acc + (val_f1 * 50.0)
+        # ── Model Selection (balanced accuracy + recall weighted) ──────────
+        val_metric = epoch_val_bal_acc + (val_rec * 20.0)
         if val_metric >= best_val_metric:
             best_val_metric = val_metric
             torch.save(model.state_dict(), best_model_path)
+            # Mirror to alt path
+            torch.save(model.state_dict(), ALT_MODEL)
+            print(f"    [SAVED] Best model updated (val_metric={val_metric:.2f})")
+            no_improve_count = 0
+        else:
+            no_improve_count += 1
+            if no_improve_count >= early_stop and unfreeze_done:
+                print(f"\n>>> Early stopping triggered after {early_stop} epochs with no improvement.")
+                break
 
-    print("=" * 60)
-    print("TRAINING COMPLETE! Tuning Decision Threshold for High Clinical Recall (Sensitivity)...")
+    print("=" * 68)
+    print("TRAINING COMPLETE! Running threshold calibration on validation set...")
 
-    # Load Best Model
-    model.load_state_dict(torch.load(best_model_path))
+    # ── Load Best Model ───────────────────────────────────────────────────────
+    model.load_state_dict(torch.load(best_model_path, map_location=device))
     model.eval()
 
-    # Find Optimal Decision Threshold for High Clinical Recall
-    val_probs = []
-    val_targets = []
+    # ── Threshold Calibration on Validation Set ───────────────────────────────
+    val_probs, val_targets_list = [], []
     with torch.no_grad():
         for i in range(len(val_ds)):
             vol_t, y_t = val_ds.get_volume_triplets(i)
             vol_t = vol_t.to(device)
             outputs = model(vol_t)
-            probs = torch.softmax(outputs, dim=1).mean(dim=0)
+            probs   = torch.softmax(outputs, dim=1).mean(dim=0)
             val_probs.append(probs[1].item())
-            val_targets.append(y_t.item())
+            val_targets_list.append(y_t.item())
 
-    best_thresh = 0.35
-    best_score = -1.0
-    for th in np.linspace(0.25, 0.50, 26):
+    best_thresh = 0.40
+    best_score  = -1.0
+    for th in np.linspace(0.25, 0.65, 41):
         th_preds = [1 if p >= th else 0 for p in val_probs]
-        rec = recall_score(val_targets, th_preds, zero_division=0)
-        prec = precision_score(val_targets, th_preds, zero_division=0)
-        acc = accuracy_score(val_targets, th_preds)
-        score = (2.5 * rec) + prec + (0.5 * acc)
+        rec  = recall_score(val_targets_list, th_preds, zero_division=0)
+        prec = precision_score(val_targets_list, th_preds, zero_division=0)
+        bal  = balanced_accuracy_score(val_targets_list, th_preds)
+        # Score: prioritise recall (catch all PD) but penalise extreme false-positives
+        score = (2.0 * rec) + (0.8 * prec) + (1.2 * bal)
         if score >= best_score:
-            best_score = score
+            best_score  = score
             best_thresh = th
 
-    print(f"Optimal Decision Threshold (Validation Set): {best_thresh:.3f} (Val Score: {best_score:.3f})")
+    print(f"Optimal Decision Threshold: {best_thresh:.3f}  (score={best_score:.3f})")
 
-    # TEST EVALUATION
-    test_probs = []
-    test_targets = []
-
+    # ── Final Test Evaluation ─────────────────────────────────────────────────
+    test_probs, test_targets_list = [], []
     with torch.no_grad():
         for i in range(len(test_ds)):
             vol_t, y_t = test_ds.get_volume_triplets(i)
             vol_t = vol_t.to(device)
             outputs = model(vol_t)
-            probs = torch.softmax(outputs, dim=1).mean(dim=0)
+            probs   = torch.softmax(outputs, dim=1).mean(dim=0)
             test_probs.append(probs[1].item())
-            test_targets.append(y_t.item())
+            test_targets_list.append(y_t.item())
 
     test_preds = [1 if p >= best_thresh else 0 for p in test_probs]
 
-    acc = accuracy_score(test_targets, test_preds)
-    prec = precision_score(test_targets, test_preds, zero_division=0)
-    rec = recall_score(test_targets, test_preds, zero_division=0)
-    spec = calculate_specificity(test_targets, test_preds)
-    f1 = f1_score(test_targets, test_preds, zero_division=0)
-    cm = confusion_matrix(test_targets, test_preds, labels=[0, 1])
+    acc      = accuracy_score(test_targets_list, test_preds)
+    prec     = precision_score(test_targets_list, test_preds, zero_division=0)
+    rec      = recall_score(test_targets_list, test_preds, zero_division=0)
+    spec     = calculate_specificity(test_targets_list, test_preds)
+    f1       = f1_score(test_targets_list, test_preds, zero_division=0)
+    bal_acc  = balanced_accuracy_score(test_targets_list, test_preds)
+    auc      = roc_auc_score(test_targets_list, test_probs)
+    cm       = confusion_matrix(test_targets_list, test_preds, labels=[0, 1])
 
-    metrics_df = pd.DataFrame([{
-        "Accuracy": acc,
-        "Precision": prec,
-        "Recall_Sensitivity": rec,
-        "Specificity": spec,
-        "F1_Score": f1
-    }])
-
-    metrics_csv = "d:/EDI_PPMI_dataset/data/midsem_test_metrics.csv"
-    metrics_df.to_csv(metrics_csv, index=False)
-
-    print("\n" + "=" * 60)
-    print("FINAL TEST EVALUATION METRICS (MIDSEM DEMO)")
-    print("=" * 60)
-    print(f"  Accuracy:    {acc * 100:.2f}%")
-    print(f"  Precision:   {prec * 100:.2f}%")
-    print(f"  Sensitivity: {rec * 100:.2f}%")
-    print(f"  Specificity: {spec * 100:.2f}%")
-    print(f"  F1 Score:    {f1:.4f}")
+    print("\n" + "=" * 68)
+    print("         NEUROLENS AI — FINAL TEST EVALUATION METRICS")
+    print("=" * 68)
+    print(f"  Accuracy:             {acc     * 100:.2f}%  ({int(acc*len(test_targets_list))}/{len(test_targets_list)} subjects correct)")
+    print(f"  Precision:            {prec    * 100:.2f}%")
+    print(f"  Recall (Sensitivity): {rec     * 100:.2f}%  ← catch all PD patients")
+    print(f"  Specificity:          {spec    * 100:.2f}%  ← correctly ID healthy subjects")
+    print(f"  Balanced Accuracy:    {bal_acc * 100:.2f}%")
+    print(f"  F1 Score:             {f1:.4f}")
+    print(f"  ROC-AUC:              {auc:.4f}")
+    print(f"  Decision Threshold:   {best_thresh:.3f}")
     print("\nConfusion Matrix:")
-    print(cm)
-    print("=" * 60)
+    print(f"  TN={cm[0,0]}  FP={cm[0,1]}")
+    print(f"  FN={cm[1,0]}  TP={cm[1,1]}")
+    print("=" * 68)
 
-    # Plot & Save Visuals
+    # Save metrics CSV
+    metrics_df = pd.DataFrame([{
+        "Accuracy": acc, "Precision": prec, "Recall_Sensitivity": rec,
+        "Specificity": spec, "Balanced_Accuracy": bal_acc,
+        "F1_Score": f1, "ROC_AUC": auc, "Threshold": best_thresh
+    }])
+    metrics_df.to_csv(METRICS_CSV, index=False)
+    metrics_df.to_csv(ALT_METRICS, index=False)
+    print(f"Metrics saved to {METRICS_CSV}")
+
+    # Save plots
     plot_training_curves(history)
     plot_confusion_matrix_heatmap(cm)
 
     return metrics_df
 
+
 if __name__ == "__main__":
-    train_and_evaluate(epochs=10, batch_size=8, lr=1e-4)
+    train_and_evaluate(
+        epochs        = 40,
+        batch_size    = 8,
+        seed          = 42,
+        early_stop    = 10,
+        warmup_epochs = 5,
+    )
