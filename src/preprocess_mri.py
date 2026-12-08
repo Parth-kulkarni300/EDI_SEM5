@@ -148,8 +148,17 @@ def preprocess_subject(subject_id, dicom_dir, raw_out_dir, prep_out_dir):
         "status": "SUCCESS"
     }
 
-def process_all_subjects(ppmi_dir="d:/EDI_PPMI_dataset/PPMI", output_base="d:/EDI_PPMI_dataset/data"):
+def process_all_subjects(ppmi_dir=None, output_base=None):
+    base_dir = Path(__file__).resolve().parent.parent
+    if ppmi_dir is None:
+        ppmi_dir = "d:/EDI_PPMI_dataset/PPMI" if Path("d:/EDI_PPMI_dataset/PPMI").exists() else str(base_dir / "PPMI")
+    if output_base is None:
+        output_base = "d:/EDI_PPMI_dataset/data" if Path("d:/EDI_PPMI_dataset").exists() else str(base_dir / "data")
+
     ppmi_path = Path(ppmi_dir)
+    if not ppmi_path.exists():
+        raise FileNotFoundError(f"PPMI directory not found: {ppmi_path}")
+
     subjects = [d for d in ppmi_path.iterdir() if d.is_dir()]
     
     print(f"Starting MRI preprocessing pipeline for {len(subjects)} subjects...\n")
@@ -171,6 +180,7 @@ def process_all_subjects(ppmi_dir="d:/EDI_PPMI_dataset/PPMI", output_base="d:/ED
 
     df = pd.DataFrame(results)
     summary_path = Path(output_base) / "preprocessing_summary.csv"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(summary_path, index=False)
     print("\n" + "="*60)
     print(f"PREPROCESSING COMPLETE! Saved summary to {summary_path}")
@@ -178,4 +188,9 @@ def process_all_subjects(ppmi_dir="d:/EDI_PPMI_dataset/PPMI", output_base="d:/ED
     return df
 
 if __name__ == "__main__":
-    process_all_subjects()
+    import argparse
+    parser = argparse.ArgumentParser(description="Preprocess PPMI DICOM MRI scans into 3D NIfTI volumes.")
+    parser.add_argument("--ppmi-dir", type=str, default=None, help="Path to raw PPMI subject folders")
+    parser.add_argument("--output-base", type=str, default=None, help="Base output directory for nifti_raw and nifti_processed")
+    args = parser.parse_args()
+    process_all_subjects(ppmi_dir=args.ppmi_dir, output_base=args.output_base)

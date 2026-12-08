@@ -125,16 +125,40 @@ def create_patient_level_splits(manifest_csv=None,
 
     return splits
 
+def find_nifti_processed_dir():
+    env_dir = os.environ.get("NEUROLENS_DATA_DIR")
+    candidates = []
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([
+        BASE_DIR / "data" / "nifti_processed",
+        Path("d:/EDI_PPMI_dataset/data/nifti_processed"),
+    ])
+    for c in candidates:
+        if c.exists() and any(c.glob("*_prep.nii.gz")):
+            return c
+    return candidates[0]
+
+
 class MRISliceDataset(Dataset):
     """
     PyTorch Dataset loading 2.5D MRI slices from preprocessed 3D NIfTI volumes.
     Supports Data Augmentation for training set generalization.
     """
-    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None):
+    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None, strict=True):
         self.subject_ids = subject_ids
         self.labels = labels
-        self.data_dir = Path(data_dir) if data_dir else BASE_DIR / "data" / "nifti_processed"
+        self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
         self.is_train = is_train
+        self.strict = strict
+
+        if self.strict and len(self.subject_ids) > 0:
+            missing = [s for s in self.subject_ids if not self._resolve_nifti_path(s).exists()]
+            if len(missing) == len(self.subject_ids):
+                raise FileNotFoundError(
+                    f"No preprocessed NIfTI files (*_prep.nii.gz) found in '{self.data_dir}'. "
+                    f"Pass --data-dir or set NEUROLENS_DATA_DIR to your nifti_processed folder."
+                )
 
         if transform:
             self.transform = transform
@@ -157,6 +181,14 @@ class MRISliceDataset(Dataset):
                 T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ])
 
+    def _resolve_nifti_path(self, sub_id):
+        file_path = self.data_dir / f"{sub_id}_prep.nii.gz"
+        if not file_path.exists():
+            alt_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
+            if alt_path.exists():
+                return alt_path
+        return file_path
+
     def __len__(self):
         return len(self.subject_ids)
 
@@ -164,10 +196,10 @@ class MRISliceDataset(Dataset):
         sub_id = self.subject_ids[idx]
         label = self.labels[sub_id]
         
-        file_path = self.data_dir / f"{sub_id}_prep.nii.gz"
+        file_path = self._resolve_nifti_path(sub_id)
         if not file_path.exists():
-            file_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
+            if self.strict:
+                raise FileNotFoundError(f"Missing preprocessed NIfTI file: {file_path}")
             return torch.zeros((3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
         img = sitk.ReadImage(str(file_path))
@@ -197,10 +229,10 @@ class MRISliceDataset(Dataset):
         sub_id = self.subject_ids[idx]
         label = self.labels[sub_id]
         
-        file_path = self.data_dir / f"{sub_id}_prep.nii.gz"
+        file_path = self._resolve_nifti_path(sub_id)
         if not file_path.exists():
-            file_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
+            if self.strict:
+                raise FileNotFoundError(f"Missing preprocessed NIfTI file: {file_path}")
             return torch.zeros((1, 3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
         img = sitk.ReadImage(str(file_path))

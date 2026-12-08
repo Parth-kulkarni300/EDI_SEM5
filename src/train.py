@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import time
+import argparse
 from pathlib import Path
 
 # Add project root to sys.path
@@ -34,14 +35,17 @@ BEST_MODEL    = BASE_DIR / "data" / "best_resnet18.pth"
 METRICS_CSV   = BASE_DIR / "data" / "midsem_test_metrics.csv"
 SPLITS_JSON   = BASE_DIR / "data" / "dataset_splits.json"
 
-# Mirror paths for d:/EDI_PPMI_dataset (kept in sync)
-ALT_PLOTS     = Path("d:/EDI_PPMI_dataset/data/plots")
-ALT_METRICS   = Path("d:/EDI_PPMI_dataset/data/midsem_test_metrics.csv")
-ALT_MODEL     = Path("d:/EDI_PPMI_dataset/data/best_resnet18.pth")
-ALT_SPLITS    = Path("d:/EDI_PPMI_dataset/data/dataset_splits.json")
+# Mirror paths for d:/EDI_PPMI_dataset (kept in sync only when that drive exists)
+ALT_ROOT      = Path("d:/EDI_PPMI_dataset")
+HAS_ALT_DIR   = ALT_ROOT.exists()
+ALT_PLOTS     = ALT_ROOT / "data" / "plots"
+ALT_METRICS   = ALT_ROOT / "data" / "midsem_test_metrics.csv"
+ALT_MODEL     = ALT_ROOT / "data" / "best_resnet18.pth"
+ALT_SPLITS    = ALT_ROOT / "data" / "dataset_splits.json"
 
 PLOTS_DIR.mkdir(parents=True, exist_ok=True)
-ALT_PLOTS.mkdir(parents=True, exist_ok=True)
+if HAS_ALT_DIR:
+    ALT_PLOTS.mkdir(parents=True, exist_ok=True)
 
 
 def calculate_specificity(y_true, y_pred):
@@ -50,13 +54,15 @@ def calculate_specificity(y_true, y_pred):
     return tn / (tn + fp + 1e-8)
 
 
-def save_plot(fig, name):
-    """Save plot to both output directories at 300 DPI."""
-    for d in [PLOTS_DIR, ALT_PLOTS]:
-        fig.savefig(d / name, dpi=300, bbox_inches="tight")
+def save_plot(fig, name, plots_dir=PLOTS_DIR):
+    """Save plot to output directory (and alt directory if present) at 300 DPI."""
+    Path(plots_dir).mkdir(parents=True, exist_ok=True)
+    fig.savefig(Path(plots_dir) / name, dpi=300, bbox_inches="tight")
+    if HAS_ALT_DIR and Path(plots_dir).resolve() != ALT_PLOTS.resolve():
+        fig.savefig(ALT_PLOTS / name, dpi=300, bbox_inches="tight")
 
 
-def plot_training_curves(history):
+def plot_training_curves(history, plots_dir=PLOTS_DIR):
     epochs = range(1, len(history["train_loss"]) + 1)
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
@@ -87,13 +93,13 @@ def plot_training_curves(history):
     axes[1].legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc")
 
     plt.tight_layout()
-    save_plot(fig, "plot1_training_validation_loss.png")
-    save_plot(fig, "training_curves.png")
+    save_plot(fig, "plot1_training_validation_loss.png", plots_dir=plots_dir)
+    save_plot(fig, "training_curves.png", plots_dir=plots_dir)
     plt.close(fig)
     print(f"Saved training curves.")
 
 
-def plot_confusion_matrix_heatmap(cm):
+def plot_confusion_matrix_heatmap(cm, plots_dir=PLOTS_DIR):
     fig, ax = plt.subplots(figsize=(6, 5))
     fig.patch.set_facecolor("#07090e")
     ax.set_facecolor("#07090e")
@@ -117,8 +123,8 @@ def plot_confusion_matrix_heatmap(cm):
     ax.set_ylabel("True Clinical Label", color="#94a3b8")
 
     plt.tight_layout()
-    save_plot(fig, "plot4_confusion_matrix.png")
-    save_plot(fig, "confusion_matrix.png")
+    save_plot(fig, "plot4_confusion_matrix.png", plots_dir=plots_dir)
+    save_plot(fig, "confusion_matrix.png", plots_dir=plots_dir)
     plt.close(fig)
     print("Saved confusion matrix plot.")
 
@@ -132,12 +138,22 @@ def train_and_evaluate(
     seed          = 42,
     early_stop    = 10,    # ← patience for early stopping
     warmup_epochs = 5,     # ← freeze backbone for first N epochs, then fine-tune
+    data_dir      = None,
+    output_dir    = None,
+    num_workers   = 0,
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nUsing device: {device}")
     print(f"Training config: {epochs} epochs | batch={batch_size} | early_stop patience={early_stop}")
+
+    out_root = Path(output_dir) if output_dir else (BASE_DIR / "data")
+    plots_dir = out_root / "plots"
+    best_model_path = out_root / "best_resnet18.pth"
+    metrics_csv_path = out_root / "midsem_test_metrics.csv"
+    out_root.mkdir(parents=True, exist_ok=True)
+    plots_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Load Splits ───────────────────────────────────────────────────────────
     splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
@@ -148,12 +164,12 @@ def train_and_evaluate(
         splits = create_patient_level_splits()
 
     # ── Datasets & Loaders ────────────────────────────────────────────────────
-    train_ds = MRISliceDataset(splits["train"], splits["labels"], is_train=True)
-    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], is_train=False)
-    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], is_train=False)
+    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=data_dir, is_train=True)
+    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=data_dir, is_train=False)
+    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=data_dir, is_train=False)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=0)
-    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=0)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=num_workers)
+    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
     print(f"Dataset — Train: {len(train_ds)} | Val: {len(val_ds)} | Test: {len(test_ds)}")
 
@@ -206,7 +222,6 @@ def train_and_evaluate(
     }
 
     best_val_metric  = -1.0
-    best_model_path  = BEST_MODEL
     no_improve_count = 0
     unfreeze_done    = False
 
@@ -293,8 +308,8 @@ def train_and_evaluate(
         if val_metric >= best_val_metric:
             best_val_metric = val_metric
             torch.save(model.state_dict(), best_model_path)
-            # Mirror to alt path
-            torch.save(model.state_dict(), ALT_MODEL)
+            if HAS_ALT_DIR and best_model_path.resolve() != ALT_MODEL.resolve():
+                torch.save(model.state_dict(), ALT_MODEL)
             print(f"    [SAVED] Best model updated (val_metric={val_metric:.2f})")
             no_improve_count = 0
         else:
@@ -380,22 +395,37 @@ def train_and_evaluate(
         "Specificity": spec, "Balanced_Accuracy": bal_acc,
         "F1_Score": f1, "ROC_AUC": auc, "Threshold": best_thresh
     }])
-    metrics_df.to_csv(METRICS_CSV, index=False)
-    metrics_df.to_csv(ALT_METRICS, index=False)
-    print(f"Metrics saved to {METRICS_CSV}")
+    metrics_df.to_csv(metrics_csv_path, index=False)
+    if HAS_ALT_DIR and metrics_csv_path.resolve() != ALT_METRICS.resolve():
+        metrics_df.to_csv(ALT_METRICS, index=False)
+    print(f"Metrics saved to {metrics_csv_path}")
 
     # Save plots
-    plot_training_curves(history)
-    plot_confusion_matrix_heatmap(cm)
+    plot_training_curves(history, plots_dir=plots_dir)
+    plot_confusion_matrix_heatmap(cm, plots_dir=plots_dir)
 
     return metrics_df
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train NeuroLens AI ResNet18 on 2.5D MRI slices.")
+    parser.add_argument("--data-dir", type=str, default=None, help="Path to nifti_processed directory")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory to save model, metrics, and plots")
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--early-stop", type=int, default=10)
+    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--num-workers", type=int, default=0)
+    args = parser.parse_args()
+
     train_and_evaluate(
-        epochs        = 40,
-        batch_size    = 8,
-        seed          = 42,
-        early_stop    = 10,
-        warmup_epochs = 5,
+        epochs        = args.epochs,
+        batch_size    = args.batch_size,
+        seed          = args.seed,
+        early_stop    = args.early_stop,
+        warmup_epochs = args.warmup_epochs,
+        data_dir      = args.data_dir,
+        output_dir    = args.output_dir,
+        num_workers   = args.num_workers,
     )
