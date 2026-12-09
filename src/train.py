@@ -132,48 +132,80 @@ def plot_confusion_matrix_heatmap(cm, plots_dir=PLOTS_DIR):
 # ─────────────────────────────────────────────────────────────────────────────
 # Main Training Function
 # ─────────────────────────────────────────────────────────────────────────────
+def make_optimizer(model, arch, backbone_lr, head_lr):
+    """Differential learning rates with strong weight decay to prevent MRI overfitting."""
+    head_key = "classifier" if arch == "densenet121" else "fc"
+    backbone_params = [
+        p for n, p in model.backbone.named_parameters()
+        if p.requires_grad and head_key not in n
+    ]
+    head_params = [
+        p for n, p in model.backbone.named_parameters()
+        if p.requires_grad and head_key in n
+    ]
+    return optim.AdamW([
+        {"params": backbone_params, "lr": backbone_lr, "weight_decay": 5e-2},
+        {"params": head_params,     "lr": head_lr,     "weight_decay": 5e-2},
+    ])
+
+
+def configure_trainable_layers(model, arch, phase):
+    """Phase 1: train head only. Phase 2: unfreeze only final block + head."""
+    head_key = "classifier" if arch == "densenet121" else "fc"
+    if phase == 1:
+        for n, p in model.backbone.named_parameters():
+            p.requires_grad = (head_key in n)
+    else:
+        unfreeze_keys = ["denseblock4", "norm5", "classifier"] if arch == "densenet121" else ["layer4", "fc"]
+        for n, p in model.backbone.named_parameters():
+            p.requires_grad = any(n.startswith(k) for k in unfreeze_keys)
+
+
 def train_and_evaluate(
-    epochs        = 35,
-    batch_size    = 16,
-    seed          = 42,
-    early_stop    = 10,
-    warmup_epochs = 3,
-    data_dir      = None,
-    output_dir    = None,
-    num_workers   = 0,
+    epochs         = 35,
+    batch_size     = 16,
+    seed           = 42,
+    early_stop     = 12,
+    warmup_epochs  = 4,
+    data_dir       = None,
+    cache_dir      = None,
+    output_dir     = None,
+    num_workers    = 2,
     rebuild_splits = False,
+    arch           = "resnet18",
+    mixup_alpha    = 0.2,
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\nUsing device: {device}")
-    print(f"Training config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | early_stop={early_stop}")
+    print(f"\nUsing device: {device} | Arch: {arch}")
+    print(f"Training config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | mixup={mixup_alpha} | early_stop={early_stop}")
 
     out_root = Path(output_dir) if output_dir else (BASE_DIR / "data")
     plots_dir = out_root / "plots"
-    best_model_path = out_root / "best_resnet18.pth"
+    best_model_path = out_root / f"best_{arch}.pth"
     metrics_csv_path = out_root / "midsem_test_metrics.csv"
     out_root.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Load or Rebuild Splits (use all available preprocessed subjects) ─────
+    # ── Load or Rebuild Splits (use all valid >=30-slice subjects) ──────────
     from src.dataset import find_nifti_processed_dir
     resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+    resolved_cache_dir = Path(cache_dir) if cache_dir else (resolved_data_dir.parent / "slice_cache")
 
     splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
     splits = None
     if splits_path.exists() and not rebuild_splits:
         with open(splits_path, "r") as f:
             splits = json.load(f)
-        # Upgrade old 190-subject split automatically if more subjects are available
         avail_count = len(list(resolved_data_dir.glob("*_prep.nii.gz"))) if resolved_data_dir.exists() else 0
         used_count = len(splits["train"]) + len(splits["val"]) + len(splits["test"])
         if avail_count > used_count + 50:
-            print(f"Found {avail_count} preprocessed volumes (vs {used_count} in old splits). Rebuilding splits to use all data...")
+            print(f"Found {avail_count} preprocessed volumes (vs {used_count} in old splits). Rebuilding splits...")
             splits = None
 
     if splits is None:
-        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, seed=seed)
+        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=30, seed=seed)
 
     # ── Filter splits to subjects that actually exist on disk ─────────────────
     for split_name in ["train", "val", "test"]:
@@ -190,10 +222,10 @@ def train_and_evaluate(
             f"Found train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}."
         )
 
-    # ── Datasets & Balanced Sampler ───────────────────────────────────────────
-    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=resolved_data_dir, is_train=True, slices_per_subject=5)
-    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=resolved_data_dir, is_train=False)
-    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=resolved_data_dir, is_train=False)
+    # ── Datasets (fast cached slice bags) & Balanced Sampler ──────────────────
+    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=True, bag_mode=True)
+    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, bag_mode=True)
+    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, bag_mode=True)
 
     sample_labels = [train_ds.get_sample_label(i) for i in range(len(train_ds))]
     class_counts  = np.bincount(sample_labels)
@@ -203,37 +235,17 @@ def train_and_evaluate(
     train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler, num_workers=num_workers, pin_memory=(device.type == "cuda"))
 
     print(
-        f"Subjects — Train: {len(splits['train'])} ({len(train_ds)} multi-slice samples) | "
+        f"Subjects — Train: {len(splits['train'])} (bagged 5-slice volumes) | "
         f"Val: {len(val_ds)} | Test: {len(test_ds)}"
     )
 
     # ── Model & Loss ──────────────────────────────────────────────────────────
-    model = build_model(num_classes=2, pretrained=True, device=device)
-
-    for param in model.backbone.parameters():
-        param.requires_grad = False
-    for param in model.backbone.fc.parameters():
-        param.requires_grad = True
+    model = build_model(num_classes=2, pretrained=True, device=device, arch=arch, dropout_rate=0.5)
+    configure_trainable_layers(model, arch=arch, phase=1)
 
     criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
-    # Optimizer: only head params in phase 1
-    def make_optimizer(model, backbone_lr, head_lr):
-        """Differential learning rates: backbone gets 10x lower LR than head."""
-        backbone_params = [
-            p for n, p in model.backbone.named_parameters()
-            if p.requires_grad and "fc" not in n
-        ]
-        head_params = [
-            p for n, p in model.backbone.named_parameters()
-            if p.requires_grad and "fc" in n
-        ]
-        return optim.AdamW([
-            {"params": backbone_params, "lr": backbone_lr, "weight_decay": 1e-3},
-            {"params": head_params,     "lr": head_lr,     "weight_decay": 1e-2},
-        ])
-
-    optimizer = make_optimizer(model, backbone_lr=0.0, head_lr=1e-3)
+    optimizer = make_optimizer(model, arch=arch, backbone_lr=0.0, head_lr=1e-3)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
 
     history = {
@@ -251,42 +263,47 @@ def train_and_evaluate(
 
     for epoch in range(1, epochs + 1):
 
-        # ═══════════════════════════════════════════════════════════════════
-        # PHASE 2 SWITCH: After warmup, unfreeze layer3 + layer4 for fine-tuning
-        # layer3 & layer4 are the last two ResNet blocks — most task-specific
-        # ═══════════════════════════════════════════════════════════════════
         if epoch == warmup_epochs + 1 and not unfreeze_done:
-            print(f"\n>>> Epoch {epoch}: Switching to Phase 2 — Unfreezing layer3 + layer4 for fine-tuning <<<")
-            for name, param in model.backbone.named_parameters():
-                if any(name.startswith(blk) for blk in ["layer3", "layer4", "fc"]):
-                    param.requires_grad = True
-            # Rebuild optimizer with differential LRs
-            optimizer = make_optimizer(model, backbone_lr=1e-5, head_lr=1e-4)
+            print(f"\n>>> Epoch {epoch}: Switching to Phase 2 — Unfreezing final block + head <<<")
+            configure_trainable_layers(model, arch=arch, phase=2)
+            optimizer = make_optimizer(model, arch=arch, backbone_lr=2e-5, head_lr=1e-4)
             scheduler = optim.lr_scheduler.CosineAnnealingLR(
-                optimizer, T_max=epochs - warmup_epochs, eta_min=1e-7
+                optimizer, T_max=max(1, epochs - warmup_epochs), eta_min=1e-7
             )
             unfreeze_done = True
             history["unfreeze_epoch"] = epoch
-            no_improve_count = 0  # reset early stopping counter after unfreeze
+            no_improve_count = 0
             print("=" * 68)
 
-        # ── TRAIN ──────────────────────────────────────────────────────────
+        # ── TRAIN (Volume Bag Pooling + Mixup) ─────────────────────────────
         model.train()
         running_loss = 0.0
         all_preds, all_targets = [], []
 
-        for x_b, y_b in train_loader:
-            x_b, y_b = x_b.to(device), y_b.to(device)
+        for x_bag, y_b in train_loader:
+            x_bag, y_b = x_bag.to(device), y_b.to(device)
+            bsz, k_slices = x_bag.shape[0], x_bag.shape[1]
+
+            if mixup_alpha > 0.0 and bsz > 1:
+                lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+                perm = torch.randperm(bsz, device=device)
+                x_mixed = lam * x_bag + (1.0 - lam) * x_bag[perm]
+                y_a, y_b_perm = y_b, y_b[perm]
+            else:
+                lam = 1.0
+                x_mixed = x_bag
+                y_a, y_b_perm = y_b, y_b
+
             optimizer.zero_grad()
-            outputs = model(x_b)
-            loss    = criterion(outputs, y_b)
+            flat_out = model(x_mixed.view(bsz * k_slices, 3, 224, 224))
+            bag_logits = flat_out.view(bsz, k_slices, 2).mean(dim=1)
+            loss = lam * criterion(bag_logits, y_a) + (1.0 - lam) * criterion(bag_logits, y_b_perm)
             loss.backward()
-            # Gradient clipping to stabilise fine-tuning
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
-            running_loss += loss.item() * x_b.size(0)
-            preds = torch.argmax(outputs, dim=1)
+            running_loss += loss.item() * bsz
+            preds = torch.argmax(bag_logits, dim=1)
             all_preds.extend(preds.cpu().numpy())
             all_targets.extend(y_b.cpu().numpy())
 
@@ -437,13 +454,16 @@ def train_and_evaluate(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train NeuroLens AI ResNet18 on 2.5D MRI slices.")
     parser.add_argument("--data-dir", type=str, default=None, help="Path to nifti_processed directory")
+    parser.add_argument("--cache-dir", type=str, default=None, help="Directory for cached .npy slice bags")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to save model, metrics, and plots")
+    parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "densenet121"])
     parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--early-stop", type=int, default=10)
-    parser.add_argument("--warmup-epochs", type=int, default=3)
-    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--early-stop", type=int, default=12)
+    parser.add_argument("--warmup-epochs", type=int, default=4)
+    parser.add_argument("--mixup-alpha", type=float, default=0.2)
+    parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--rebuild-splits", action="store_true")
     args = parser.parse_args()
 
@@ -454,7 +474,10 @@ if __name__ == "__main__":
         early_stop     = args.early_stop,
         warmup_epochs  = args.warmup_epochs,
         data_dir       = args.data_dir,
+        cache_dir      = args.cache_dir,
         output_dir     = args.output_dir,
         num_workers    = args.num_workers,
         rebuild_splits = args.rebuild_splits,
+        arch           = args.arch,
+        mixup_alpha    = args.mixup_alpha,
     )

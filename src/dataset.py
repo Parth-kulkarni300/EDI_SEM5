@@ -45,15 +45,69 @@ def find_manifest_csv():
             return c
     return candidates[0]
 
+def get_slice_axis(arr):
+    """Identify the slice depth axis (typically the smallest spatial dimension)."""
+    shape = arr.shape
+    if shape[2] < min(shape[0], shape[1]):
+        return 2
+    if shape[0] < min(shape[1], shape[2]):
+        return 0
+    return 2
+
+
+def extract_aligned_slice(arr, slice_idx, slice_axis=None):
+    """
+    Extract an upright 2D brain slice matching app.py orientation & 1st-99th percentile contrast.
+    """
+    if slice_axis is None:
+        slice_axis = get_slice_axis(arr)
+    depth = arr.shape[slice_axis]
+    slice_idx = max(0, min(depth - 1, int(slice_idx)))
+
+    if slice_axis == 2:
+        slice_2d = arr[:, :, slice_idx]
+    elif slice_axis == 0:
+        slice_2d = arr[slice_idx, :, :]
+    else:
+        slice_2d = arr[:, slice_idx, :]
+
+    # Flip vertically to ensure upright anatomical head orientation (matches app.py)
+    slice_2d = np.flipud(slice_2d)
+
+    mask = slice_2d > 0
+    if np.any(mask):
+        p1, p99 = np.percentile(slice_2d[mask], (1, 99))
+        norm = np.clip((slice_2d - p1) / (p99 - p1 + 1e-8), 0.0, 1.0)
+        norm[~mask] = 0.0
+    else:
+        norm = np.zeros_like(slice_2d, dtype=np.float32)
+    return norm.astype(np.float32)
+
+
+def extract_triplet_stack(arr, center_idx, slice_axis=None, step=2):
+    """Extract 3 adjacent slices around center_idx stacked as [H, W, 3] uint8."""
+    if slice_axis is None:
+        slice_axis = get_slice_axis(arr)
+    depth = arr.shape[slice_axis]
+    c = max(0, min(depth - 1, int(center_idx)))
+    s1 = extract_aligned_slice(arr, max(0, c - step), slice_axis)
+    s2 = extract_aligned_slice(arr, c, slice_axis)
+    s3 = extract_aligned_slice(arr, min(depth - 1, c + step), slice_axis)
+    stacked = np.stack([s1, s2, s3], axis=-1)
+    return (stacked * 255.0).astype(np.uint8)
+
+
 def create_patient_level_splits(manifest_csv=None,
                                 ppmi_dir=None,
                                 summary_csv=None,
                                 out_json=None,
                                 data_dir=None,
+                                min_depth=30,
                                 seed=42):
     """
     Creates strict patient/subject level train/val/test splits to avoid data leakage.
-    Keeps val/test balanced (50/50 PD vs HC) and uses ALL remaining valid subjects for training.
+    Filters out heavily squashed volumes (< min_depth slices), keeps val/test 50/50,
+    and uses all remaining valid subjects for training.
     """
     if manifest_csv is None:
         manifest_csv = find_manifest_csv()
@@ -69,8 +123,16 @@ def create_patient_level_splits(manifest_csv=None,
 
     valid_subjects = set()
     if resolved_data_dir.exists() and any(resolved_data_dir.glob("*_prep.nii.gz")):
-        for p in resolved_data_dir.glob("*_prep.nii.gz"):
-            valid_subjects.add(p.name.replace("_prep.nii.gz", ""))
+        reader = sitk.ImageFileReader()
+        for p in sorted(resolved_data_dir.glob("*_prep.nii.gz")):
+            sub = p.name.replace("_prep.nii.gz", "")
+            try:
+                reader.SetFileName(str(p))
+                reader.ReadImageInformation()
+                if min(reader.GetSize()) >= min_depth:
+                    valid_subjects.add(sub)
+            except Exception:
+                continue
     elif os.path.exists(summary_csv):
         summary_df = pd.read_csv(summary_csv)
         for _, row in summary_df.iterrows():
@@ -78,8 +140,7 @@ def create_patient_level_splits(manifest_csv=None,
             prep_size_str = str(row["prep_size"])
             try:
                 dims = [int(x.strip()) for x in prep_size_str.strip("()[]").split(",") if x.strip()]
-                depth = min(dims)
-                if depth >= 15:
+                if min(dims) >= min_depth:
                     valid_subjects.add(sub)
             except Exception:
                 valid_subjects.add(sub)
@@ -149,20 +210,64 @@ def find_nifti_processed_dir():
     return candidates[0]
 
 
+SLICE_FRACS = (0.35, 0.425, 0.50, 0.575, 0.65)
+
+
+def extract_subject_bag_uint8(nifti_path, fracs=SLICE_FRACS, out_size=224):
+    """Read a preprocessed 3D NIfTI volume once and extract K upright 2.5D triplets [K, H, W, 3] uint8."""
+    from PIL import Image
+    img = sitk.ReadImage(str(nifti_path))
+    arr = sitk.GetArrayFromImage(img)
+    slice_axis = get_slice_axis(arr)
+    depth = arr.shape[slice_axis]
+    step = max(1, depth // 40)
+
+    stacks = []
+    for frac in fracs:
+        center = int(round(frac * (depth - 1)))
+        triplet_u8 = extract_triplet_stack(arr, center, slice_axis=slice_axis, step=step)
+        if triplet_u8.shape[0] != out_size or triplet_u8.shape[1] != out_size:
+            triplet_u8 = np.array(Image.fromarray(triplet_u8).resize((out_size, out_size), Image.BILINEAR))
+        stacks.append(triplet_u8)
+    return np.stack(stacks, axis=0)
+
+
+def prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS):
+    """Pre-extract 2.5D slice bags to uncompressed .npy files for ~50x faster GPU training."""
+    data_dir = Path(data_dir)
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    missing = [s for s in subject_ids if not (cache_dir / f"{s}.npy").exists()]
+    if not missing:
+        return
+
+    print(f"Building fast slice cache for {len(missing)} subjects in '{cache_dir}'...")
+    for idx, sub_id in enumerate(missing, 1):
+        nifti_path = data_dir / f"{sub_id}_prep.nii.gz"
+        if not nifti_path.exists():
+            nifti_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
+        if not nifti_path.exists():
+            continue
+        bag_u8 = extract_subject_bag_uint8(nifti_path, fracs=fracs)
+        np.save(cache_dir / f"{sub_id}.npy", bag_u8)
+        if idx % 100 == 0 or idx == len(missing):
+            print(f"  Cached {idx}/{len(missing)} subjects...")
+
+
 class MRISliceDataset(Dataset):
     """
-    PyTorch Dataset loading 2.5D MRI slices from preprocessed 3D NIfTI volumes.
-    Uses multi-slice sampling during training to increase effective dataset diversity.
+    PyTorch Dataset loading 2.5D MRI slice bags [K, 3, 224, 224] per subject.
+    Aligns slice axis & orientation with app.py and supports fast .npy caching.
     """
-    TRAIN_OFFSETS = [-10, -5, 0, 5, 10]
-
-    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None, strict=True, slices_per_subject=5):
+    def __init__(self, subject_ids, labels, data_dir=None, cache_dir=None, is_train=False, transform=None, strict=True, bag_mode=True):
         self.subject_ids = subject_ids
         self.labels = labels
         self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+        self.cache_dir = Path(cache_dir) if cache_dir else None
         self.is_train = is_train
         self.strict = strict
-        self.slices_per_subject = slices_per_subject if is_train else 1
+        self.bag_mode = bag_mode
 
         if self.strict and len(self.subject_ids) > 0:
             missing = [s for s in self.subject_ids if not self._resolve_nifti_path(s).exists()]
@@ -172,21 +277,22 @@ class MRISliceDataset(Dataset):
                     f"Pass --data-dir or set NEUROLENS_DATA_DIR to your nifti_processed folder."
                 )
 
+        if self.cache_dir is not None and len(self.subject_ids) > 0:
+            prepare_slice_cache(self.subject_ids, self.data_dir, self.cache_dir)
+
         if transform:
             self.transform = transform
         elif is_train:
-            # Data Augmentation pipeline for Generalization
             self.transform = T.Compose([
                 T.ToPILImage(),
                 T.Resize((224, 224)),
                 T.RandomAffine(degrees=8, translate=(0.04, 0.04), scale=(0.95, 1.05)),
                 T.RandomHorizontalFlip(p=0.5),
-                T.ColorJitter(brightness=0.1, contrast=0.1),
+                T.ColorJitter(brightness=0.12, contrast=0.12),
                 T.ToTensor(),
                 T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ])
         else:
-            # Deterministic pipeline for Val / Test
             self.transform = T.Compose([
                 T.ToPILImage(),
                 T.Resize((224, 224)),
@@ -202,84 +308,51 @@ class MRISliceDataset(Dataset):
                 return alt_path
         return file_path
 
-    def __len__(self):
-        return len(self.subject_ids) * self.slices_per_subject
+    def _load_bag_uint8(self, sub_id):
+        if self.cache_dir is not None:
+            cache_path = self.cache_dir / f"{sub_id}.npy"
+            if cache_path.exists():
+                return np.load(cache_path)
 
-    def get_sample_label(self, idx):
-        sub_id = self.subject_ids[idx // self.slices_per_subject]
-        return self.labels[sub_id]
-
-    def __getitem__(self, idx):
-        sub_idx = idx // self.slices_per_subject
-        slice_slot = idx % self.slices_per_subject
-        sub_id = self.subject_ids[sub_idx]
-        label = self.labels[sub_id]
-        
         file_path = self._resolve_nifti_path(sub_id)
         if not file_path.exists():
             if self.strict:
                 raise FileNotFoundError(f"Missing preprocessed NIfTI file: {file_path}")
-            return torch.zeros((3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
+            return None
+        return extract_subject_bag_uint8(file_path)
 
-        img = sitk.ReadImage(str(file_path))
-        arr = sitk.GetArrayFromImage(img)
-        
-        z_mid = arr.shape[0] // 2
+    def __len__(self):
+        return len(self.subject_ids)
+
+    def get_sample_label(self, idx):
+        return self.labels[self.subject_ids[idx]]
+
+    def __getitem__(self, idx):
+        sub_id = self.subject_ids[idx]
+        label = self.labels[sub_id]
+        bag_u8 = self._load_bag_uint8(sub_id)
+        if bag_u8 is None:
+            shape = (len(SLICE_FRACS), 3, 224, 224) if self.bag_mode else (3, 224, 224)
+            return torch.zeros(shape, dtype=torch.float32), torch.tensor(label, dtype=torch.long)
+
+        if self.bag_mode:
+            tensors = [self.transform(bag_u8[k]) for k in range(bag_u8.shape[0])]
+            return torch.stack(tensors, dim=0), torch.tensor(label, dtype=torch.long)
+
+        mid_idx = bag_u8.shape[0] // 2
         if self.is_train:
-            base_off = self.TRAIN_OFFSETS[slice_slot % len(self.TRAIN_OFFSETS)]
-            jitter = np.random.randint(-2, 3)
-            z_mid = max(1, min(arr.shape[0] - 2, z_mid + base_off + jitter))
-
-        slice1 = arr[max(0, z_mid - 1)]
-        slice2 = arr[z_mid]
-        slice3 = arr[min(arr.shape[0] - 1, z_mid + 1)]
-
-        slice_stacked = np.stack([slice1, slice2, slice3], axis=-1)
-        
-        s_min, s_max = slice_stacked.min(), slice_stacked.max()
-        if s_max > s_min:
-            slice_uint8 = ((slice_stacked - s_min) / (s_max - s_min) * 255.0).astype(np.uint8)
-        else:
-            slice_uint8 = np.zeros_like(slice_stacked, dtype=np.uint8)
-
-        img_tensor = self.transform(slice_uint8)
-        return img_tensor, torch.tensor(label, dtype=torch.long)
+            mid_idx = np.random.randint(0, bag_u8.shape[0])
+        return self.transform(bag_u8[mid_idx]), torch.tensor(label, dtype=torch.long)
 
     def get_volume_triplets(self, idx):
         sub_id = self.subject_ids[idx]
         label = self.labels[sub_id]
-        
-        file_path = self._resolve_nifti_path(sub_id)
-        if not file_path.exists():
-            if self.strict:
-                raise FileNotFoundError(f"Missing preprocessed NIfTI file: {file_path}")
+        bag_u8 = self._load_bag_uint8(sub_id)
+        if bag_u8 is None:
             return torch.zeros((1, 3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
-        img = sitk.ReadImage(str(file_path))
-        arr = sitk.GetArrayFromImage(img)
-        
-        z_mid = arr.shape[0] // 2
-        offsets = [-6, -3, 0, 3, 6]
-        triplet_tensors = []
-
-        for off in offsets:
-            z_curr = max(1, min(arr.shape[0] - 2, z_mid + off))
-            s1 = arr[max(0, z_curr - 1)]
-            s2 = arr[z_curr]
-            s3 = arr[min(arr.shape[0] - 1, z_curr + 1)]
-            stacked = np.stack([s1, s2, s3], axis=-1)
-            
-            s_min, s_max = stacked.min(), stacked.max()
-            if s_max > s_min:
-                slice_u8 = ((stacked - s_min) / (s_max - s_min) * 255.0).astype(np.uint8)
-            else:
-                slice_u8 = np.zeros_like(stacked, dtype=np.uint8)
-
-            t = self.transform(slice_u8)
-            triplet_tensors.append(t)
-
-        volume_tensor = torch.stack(triplet_tensors, dim=0) # [3, 3, 224, 224]
-        return volume_tensor, torch.tensor(label, dtype=torch.long)
+        tensors = [self.transform(bag_u8[k]) for k in range(bag_u8.shape[0])]
+        return torch.stack(tensors, dim=0), torch.tensor(label, dtype=torch.long)
 
 if __name__ == "__main__":
     splits = create_patient_level_splits()
