@@ -133,7 +133,7 @@ def plot_confusion_matrix_heatmap(cm, plots_dir=PLOTS_DIR):
 # Main Training Function
 # ─────────────────────────────────────────────────────────────────────────────
 def make_optimizer(model, arch, backbone_lr, head_lr):
-    """Differential learning rates with strong weight decay to prevent MRI overfitting."""
+    """Differential learning rates with L2 regularization to prevent overfitting."""
     head_key = "classifier" if arch == "densenet121" else "fc"
     backbone_params = [
         p for n, p in model.backbone.named_parameters()
@@ -144,13 +144,22 @@ def make_optimizer(model, arch, backbone_lr, head_lr):
         if p.requires_grad and head_key in n
     ]
     return optim.AdamW([
-        {"params": backbone_params, "lr": backbone_lr, "weight_decay": 5e-2},
-        {"params": head_params,     "lr": head_lr,     "weight_decay": 5e-2},
+        {"params": backbone_params, "lr": backbone_lr, "weight_decay": 2e-2},
+        {"params": head_params,     "lr": head_lr,     "weight_decay": 2e-2},
     ])
 
 
+def freeze_batchnorm(model):
+    """Keep BatchNorm running stats frozen so small batches do not shift eval() calibration."""
+    for m in model.modules():
+        if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
+            m.eval()
+            for p in m.parameters():
+                p.requires_grad = False
+
+
 def configure_trainable_layers(model, arch, phase):
-    """Phase 1: train head only. Phase 2: unfreeze only final block + head."""
+    """Phase 1: train head only. Phase 2: unfreeze only final block convs + head (BNs stay frozen)."""
     head_key = "classifier" if arch == "densenet121" else "fc"
     if phase == 1:
         for n, p in model.backbone.named_parameters():
@@ -159,21 +168,22 @@ def configure_trainable_layers(model, arch, phase):
         unfreeze_keys = ["denseblock4", "norm5", "classifier"] if arch == "densenet121" else ["layer4", "fc"]
         for n, p in model.backbone.named_parameters():
             p.requires_grad = any(n.startswith(k) for k in unfreeze_keys)
+    freeze_batchnorm(model)
 
 
 def train_and_evaluate(
-    epochs         = 35,
+    epochs         = 28,
     batch_size     = 16,
     seed           = 42,
-    early_stop     = 12,
-    warmup_epochs  = 4,
+    early_stop     = 8,
+    warmup_epochs  = 6,
     data_dir       = None,
     cache_dir      = None,
     output_dir     = None,
     num_workers    = 2,
     rebuild_splits = False,
     arch           = "resnet18",
-    mixup_alpha    = 0.2,
+    mixup_alpha    = 0.0,
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -188,10 +198,10 @@ def train_and_evaluate(
     out_root.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Load or Rebuild Splits (use all valid >=50-slice subjects) ──────────
+    # ── Load or Rebuild Splits (use all valid >=25-slice subjects) ──────────
     from src.dataset import find_nifti_processed_dir
     resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
-    default_cache = Path("/content/slice_cache") if Path("/content").exists() else (resolved_data_dir.parent / "slice_cache")
+    default_cache = Path("/content/slice_cache_v4") if Path("/content").exists() else (resolved_data_dir.parent / "slice_cache_v4")
     resolved_cache_dir = Path(cache_dir) if cache_dir else default_cache
 
     splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
@@ -199,13 +209,13 @@ def train_and_evaluate(
     if splits_path.exists() and not rebuild_splits:
         with open(splits_path, "r") as f:
             splits = json.load(f)
-        if splits.get("version") != 3:
-            print("Upgrading splits to v3 (min_depth=50 clean volumes)...")
+        if splits.get("version") != 4:
+            print("Upgrading splits to v4 (min_depth=25 balanced eval + max train)...")
             splits = None
 
     if splits is None:
-        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=50, seed=seed)
-        splits["version"] = 3
+        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=25, seed=seed)
+        splits["version"] = 4
         with open(SPLITS_JSON, "w") as f:
             json.dump(splits, f, indent=2)
 
@@ -245,9 +255,11 @@ def train_and_evaluate(
     model = build_model(num_classes=2, pretrained=True, device=device, arch=arch, dropout_rate=0.5)
     configure_trainable_layers(model, arch=arch, phase=1)
 
-    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
+    # Mild PD recall weightage (1.15) with balanced batches & label smoothing
+    loss_weights = torch.tensor([1.0, 1.15], dtype=torch.float32, device=device)
+    criterion = nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=0.05)
 
-    optimizer = make_optimizer(model, arch=arch, backbone_lr=0.0, head_lr=1e-3)
+    optimizer = make_optimizer(model, arch=arch, backbone_lr=0.0, head_lr=5e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
 
     history = {
@@ -266,9 +278,9 @@ def train_and_evaluate(
     for epoch in range(1, epochs + 1):
 
         if epoch == warmup_epochs + 1 and not unfreeze_done:
-            print(f"\n>>> Epoch {epoch}: Switching to Phase 2 — Unfreezing final block + head <<<")
+            print(f"\n>>> Epoch {epoch}: Switching to Phase 2 — Gentle fine-tuning (BN frozen) <<<")
             configure_trainable_layers(model, arch=arch, phase=2)
-            optimizer = make_optimizer(model, arch=arch, backbone_lr=2e-5, head_lr=1e-4)
+            optimizer = make_optimizer(model, arch=arch, backbone_lr=5e-6, head_lr=5e-5)
             scheduler = optim.lr_scheduler.CosineAnnealingLR(
                 optimizer, T_max=max(1, epochs - warmup_epochs), eta_min=1e-7
             )
@@ -277,8 +289,9 @@ def train_and_evaluate(
             no_improve_count = 0
             print("=" * 68)
 
-        # ── TRAIN (Volume Bag Pooling + Mixup) ─────────────────────────────
+        # ── TRAIN (Volume Bag Pooling + Frozen BatchNorm) ──────────────────
         model.train()
+        freeze_batchnorm(model)
         running_loss = 0.0
         all_preds, all_targets = [], []
 
@@ -350,8 +363,8 @@ def train_and_evaluate(
             f"AUC: {val_auc:.3f} | Rec: {val_rec:.2f} Spec: {val_spec:.2f}"
         )
 
-        # ── Model Selection (ROC-AUC + Balanced Accuracy, no all-PD bias) ──
-        val_metric = (val_auc * 100.0) + epoch_val_bal_acc
+        # ── Model Selection (prioritise ROC-AUC discrimination + BalAcc) ───
+        val_metric = (val_auc * 100.0) + (0.5 * epoch_val_bal_acc)
         if val_metric >= best_val_metric:
             best_val_metric = val_metric
             torch.save(model.state_dict(), best_model_path)
@@ -385,13 +398,13 @@ def train_and_evaluate(
 
     best_thresh = 0.50
     best_score  = -1.0
-    for th in np.linspace(0.20, 0.85, 66):
+    for th in np.linspace(0.30, 0.75, 46):
         th_preds = [1 if p >= th else 0 for p in val_probs]
         rec  = recall_score(val_targets_list, th_preds, zero_division=0)
         spec = calculate_specificity(val_targets_list, th_preds)
         bal  = balanced_accuracy_score(val_targets_list, th_preds)
-        # Maximise Balanced Accuracy while penalising degenerate all-PD / all-HC thresholds
-        score = bal + 0.25 * min(rec, spec)
+        # Jointly optimise Accuracy (Balanced), PD Recall, and prevent degenerate collapse
+        score = bal + 0.15 * rec + 0.20 * min(rec, spec)
         if score > best_score:
             best_score  = score
             best_thresh = th
@@ -460,12 +473,12 @@ if __name__ == "__main__":
     parser.add_argument("--cache-dir", type=str, default=None, help="Directory for cached .npy slice bags")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to save model, metrics, and plots")
     parser.add_argument("--arch", type=str, default="resnet18", choices=["resnet18", "densenet121"])
-    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--epochs", type=int, default=28)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--early-stop", type=int, default=12)
-    parser.add_argument("--warmup-epochs", type=int, default=4)
-    parser.add_argument("--mixup-alpha", type=float, default=0.2)
+    parser.add_argument("--early-stop", type=int, default=8)
+    parser.add_argument("--warmup-epochs", type=int, default=6)
+    parser.add_argument("--mixup-alpha", type=float, default=0.0)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--rebuild-splits", action="store_true")
     args = parser.parse_args()

@@ -210,7 +210,7 @@ def find_nifti_processed_dir():
     return candidates[0]
 
 
-SLICE_FRACS = (0.35, 0.425, 0.50, 0.575, 0.65)
+SLICE_FRACS = (0.40, 0.45, 0.50, 0.55, 0.60)
 
 
 def extract_subject_bag_uint8(nifti_path, fracs=SLICE_FRACS, out_size=224):
@@ -286,9 +286,9 @@ class MRISliceDataset(Dataset):
             self.transform = T.Compose([
                 T.ToPILImage(),
                 T.Resize((224, 224)),
-                T.RandomAffine(degrees=8, translate=(0.04, 0.04), scale=(0.95, 1.05)),
+                T.RandomRotation(degrees=7),
                 T.RandomHorizontalFlip(p=0.5),
-                T.ColorJitter(brightness=0.12, contrast=0.12),
+                T.ColorJitter(brightness=0.08, contrast=0.08),
                 T.ToTensor(),
                 T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ])
