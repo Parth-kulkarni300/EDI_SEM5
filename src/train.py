@@ -17,7 +17,7 @@ import matplotlib.pyplot as plt
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from sklearn.metrics import (
     accuracy_score, precision_score, recall_score,
     f1_score, confusion_matrix, balanced_accuracy_score, roc_auc_score
@@ -133,20 +133,21 @@ def plot_confusion_matrix_heatmap(cm, plots_dir=PLOTS_DIR):
 # Main Training Function
 # ─────────────────────────────────────────────────────────────────────────────
 def train_and_evaluate(
-    epochs        = 40,    # ← increased from 10
-    batch_size    = 8,
+    epochs        = 35,
+    batch_size    = 16,
     seed          = 42,
-    early_stop    = 10,    # ← patience for early stopping
-    warmup_epochs = 5,     # ← freeze backbone for first N epochs, then fine-tune
+    early_stop    = 10,
+    warmup_epochs = 3,
     data_dir      = None,
     output_dir    = None,
     num_workers   = 0,
+    rebuild_splits = False,
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nUsing device: {device}")
-    print(f"Training config: {epochs} epochs | batch={batch_size} | early_stop patience={early_stop}")
+    print(f"Training config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | early_stop={early_stop}")
 
     out_root = Path(output_dir) if output_dir else (BASE_DIR / "data")
     plots_dir = out_root / "plots"
@@ -155,17 +156,26 @@ def train_and_evaluate(
     out_root.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Load Splits ───────────────────────────────────────────────────────────
-    splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
-    if splits_path.exists():
-        with open(splits_path, "r") as f:
-            splits = json.load(f)
-    else:
-        splits = create_patient_level_splits()
-
-    # ── Filter splits to subjects that actually exist on disk ─────────────────
+    # ── Load or Rebuild Splits (use all available preprocessed subjects) ─────
     from src.dataset import find_nifti_processed_dir
     resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+
+    splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
+    splits = None
+    if splits_path.exists() and not rebuild_splits:
+        with open(splits_path, "r") as f:
+            splits = json.load(f)
+        # Upgrade old 190-subject split automatically if more subjects are available
+        avail_count = len(list(resolved_data_dir.glob("*_prep.nii.gz"))) if resolved_data_dir.exists() else 0
+        used_count = len(splits["train"]) + len(splits["val"]) + len(splits["test"])
+        if avail_count > used_count + 50:
+            print(f"Found {avail_count} preprocessed volumes (vs {used_count} in old splits). Rebuilding splits to use all data...")
+            splits = None
+
+    if splits is None:
+        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, seed=seed)
+
+    # ── Filter splits to subjects that actually exist on disk ─────────────────
     for split_name in ["train", "val", "test"]:
         orig = splits[split_name]
         kept = [s for s in orig if (resolved_data_dir / f"{s}_prep.nii.gz").exists()]
@@ -180,38 +190,32 @@ def train_and_evaluate(
             f"Found train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}."
         )
 
-    # ── Datasets & Loaders ────────────────────────────────────────────────────
-    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=resolved_data_dir, is_train=True)
+    # ── Datasets & Balanced Sampler ───────────────────────────────────────────
+    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=resolved_data_dir, is_train=True, slices_per_subject=5)
     val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=resolved_data_dir, is_train=False)
     test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=resolved_data_dir, is_train=False)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=num_workers)
-    val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=num_workers)
+    sample_labels = [train_ds.get_sample_label(i) for i in range(len(train_ds))]
+    class_counts  = np.bincount(sample_labels)
+    sample_weights = torch.DoubleTensor([1.0 / class_counts[lbl] for lbl in sample_labels])
+    sampler = WeightedRandomSampler(weights=sample_weights, num_samples=len(sample_weights), replacement=True)
 
-    print(f"Dataset — Train: {len(train_ds)} | Val: {len(val_ds)} | Test: {len(test_ds)}")
+    train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler, num_workers=num_workers, pin_memory=(device.type == "cuda"))
 
-    # ── Class Weights ─────────────────────────────────────────────────────────
-    train_labels  = [splits["labels"][sub] for sub in splits["train"]]
-    class_counts  = np.bincount(train_labels)
-    class_weights = torch.tensor(
-        [1.0 / class_counts[0], 1.0 / class_counts[1]], dtype=torch.float32
-    ).to(device)
-    class_weights = class_weights / class_weights.sum()
+    print(
+        f"Subjects — Train: {len(splits['train'])} ({len(train_ds)} multi-slice samples) | "
+        f"Val: {len(val_ds)} | Test: {len(test_ds)}"
+    )
 
-    # ── Model ─────────────────────────────────────────────────────────────────
+    # ── Model & Loss ──────────────────────────────────────────────────────────
     model = build_model(num_classes=2, pretrained=True, device=device)
 
-    # ═══════════════════════════════════════════════════════════════════════
-    # PHASE 1 (warmup epochs): Freeze ALL backbone → only train the new head
-    # This prevents large gradients from destroying ImageNet features early on
-    # ═══════════════════════════════════════════════════════════════════════
     for param in model.backbone.parameters():
         param.requires_grad = False
-    # Always keep the classification head trainable
     for param in model.backbone.fc.parameters():
         param.requires_grad = True
 
-    criterion = nn.CrossEntropyLoss(weight=class_weights)
+    criterion = nn.CrossEntropyLoss(label_smoothing=0.05)
 
     # Optimizer: only head params in phase 1
     def make_optimizer(model, backbone_lr, head_lr):
@@ -294,34 +298,41 @@ def train_and_evaluate(
         # ── VALIDATE (Volume Multi-Triplet Voting) ─────────────────────────
         model.eval()
         val_probs, val_targets_list = [], []
+        val_loss_sum = 0.0
         with torch.no_grad():
             for i in range(len(val_ds)):
                 vol_t, y_t = val_ds.get_volume_triplets(i)
                 vol_t   = vol_t.to(device)
                 outputs = model(vol_t)
+                mean_logits = outputs.mean(dim=0, keepdim=True)
+                val_loss_sum += criterion(mean_logits, y_t.unsqueeze(0).to(device)).item()
                 probs   = torch.softmax(outputs, dim=1).mean(dim=0)
                 val_probs.append(probs[1].item())
                 val_targets_list.append(y_t.item())
 
-        val_preds         = [1 if p >= 0.40 else 0 for p in val_probs]
+        epoch_val_loss    = val_loss_sum / max(1, len(val_ds))
+        val_preds         = [1 if p >= 0.50 else 0 for p in val_probs]
         epoch_val_bal_acc = balanced_accuracy_score(val_targets_list, val_preds) * 100.0
+        val_auc           = roc_auc_score(val_targets_list, val_probs)
         val_f1            = f1_score(val_targets_list, val_preds, zero_division=0)
         val_rec           = recall_score(val_targets_list, val_preds, zero_division=0)
+        val_spec          = calculate_specificity(val_targets_list, val_preds)
 
         history["train_loss"].append(epoch_train_loss)
         history["train_bal_acc"].append(epoch_train_bal_acc)
-        history["val_loss"].append(epoch_train_loss)      # proxy (no separate val loss)
+        history["val_loss"].append(epoch_val_loss)
         history["val_bal_acc"].append(epoch_val_bal_acc)
 
         phase_tag = "FT" if unfreeze_done else "WU"
         print(
             f"[{phase_tag}] Epoch [{epoch:02d}/{epochs:02d}] | "
             f"Train Loss: {epoch_train_loss:.4f} BalAcc: {epoch_train_bal_acc:.1f}% | "
-            f"Val BalAcc: {epoch_val_bal_acc:.1f}% | F1: {val_f1:.3f} | Rec: {val_rec:.3f}"
+            f"Val Loss: {epoch_val_loss:.4f} BalAcc: {epoch_val_bal_acc:.1f}% | "
+            f"AUC: {val_auc:.3f} | Rec: {val_rec:.2f} Spec: {val_spec:.2f}"
         )
 
-        # ── Model Selection (balanced accuracy + recall weighted) ──────────
-        val_metric = epoch_val_bal_acc + (val_rec * 20.0)
+        # ── Model Selection (ROC-AUC + Balanced Accuracy, no all-PD bias) ──
+        val_metric = (val_auc * 100.0) + epoch_val_bal_acc
         if val_metric >= best_val_metric:
             best_val_metric = val_metric
             torch.save(model.state_dict(), best_model_path)
@@ -353,15 +364,14 @@ def train_and_evaluate(
             val_probs.append(probs[1].item())
             val_targets_list.append(y_t.item())
 
-    best_thresh = 0.40
+    best_thresh = 0.50
     best_score  = -1.0
-    for th in np.linspace(0.25, 0.65, 41):
+    for th in np.linspace(0.30, 0.70, 41):
         th_preds = [1 if p >= th else 0 for p in val_probs]
-        rec  = recall_score(val_targets_list, th_preds, zero_division=0)
-        prec = precision_score(val_targets_list, th_preds, zero_division=0)
         bal  = balanced_accuracy_score(val_targets_list, th_preds)
-        # Score: prioritise recall (catch all PD) but penalise extreme false-positives
-        score = (2.0 * rec) + (0.8 * prec) + (1.2 * bal)
+        f1_t = f1_score(val_targets_list, th_preds, zero_division=0)
+        # Maximise Balanced Accuracy (Sensitivity + Specificity) / 2, tie-break with F1
+        score = bal + 0.05 * f1_t
         if score >= best_score:
             best_score  = score
             best_thresh = th
@@ -428,21 +438,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train NeuroLens AI ResNet18 on 2.5D MRI slices.")
     parser.add_argument("--data-dir", type=str, default=None, help="Path to nifti_processed directory")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to save model, metrics, and plots")
-    parser.add_argument("--epochs", type=int, default=40)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=35)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--early-stop", type=int, default=10)
-    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--warmup-epochs", type=int, default=3)
     parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--rebuild-splits", action="store_true")
     args = parser.parse_args()
 
     train_and_evaluate(
-        epochs        = args.epochs,
-        batch_size    = args.batch_size,
-        seed          = args.seed,
-        early_stop    = args.early_stop,
-        warmup_epochs = args.warmup_epochs,
-        data_dir      = args.data_dir,
-        output_dir    = args.output_dir,
-        num_workers   = args.num_workers,
+        epochs         = args.epochs,
+        batch_size     = args.batch_size,
+        seed           = args.seed,
+        early_stop     = args.early_stop,
+        warmup_epochs  = args.warmup_epochs,
+        data_dir       = args.data_dir,
+        output_dir     = args.output_dir,
+        num_workers    = args.num_workers,
+        rebuild_splits = args.rebuild_splits,
     )

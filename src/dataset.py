@@ -49,9 +49,11 @@ def create_patient_level_splits(manifest_csv=None,
                                 ppmi_dir=None,
                                 summary_csv=None,
                                 out_json=None,
+                                data_dir=None,
                                 seed=42):
     """
     Creates strict patient/subject level train/val/test splits to avoid data leakage.
+    Keeps val/test balanced (50/50 PD vs HC) and uses ALL remaining valid subjects for training.
     """
     if manifest_csv is None:
         manifest_csv = find_manifest_csv()
@@ -63,9 +65,13 @@ def create_patient_level_splits(manifest_csv=None,
         out_json = BASE_DIR / "data" / "dataset_splits.json"
 
     manifest = pd.read_csv(manifest_csv)
-    
+    resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+
     valid_subjects = set()
-    if os.path.exists(summary_csv):
+    if resolved_data_dir.exists() and any(resolved_data_dir.glob("*_prep.nii.gz")):
+        for p in resolved_data_dir.glob("*_prep.nii.gz"):
+            valid_subjects.add(p.name.replace("_prep.nii.gz", ""))
+    elif os.path.exists(summary_csv):
         summary_df = pd.read_csv(summary_csv)
         for _, row in summary_df.iterrows():
             sub = str(row["subject_id"]).strip()
@@ -91,25 +97,28 @@ def create_patient_level_splits(manifest_csv=None,
         records.append({"subject_id": sub, "diagnosis": diag_str, "label": label})
 
     df = pd.DataFrame(records).drop_duplicates(subset=["subject_id"])
-    
-    # Enforce 50/50 Class Balance (Equal number of PD and Healthy Control subjects)
-    df_pd = df[df["label"] == 1]
-    df_hc = df[df["label"] == 0]
-    n_samples = min(len(df_pd), len(df_hc))
-    
-    df_pd_bal = df_pd.sample(n=n_samples, random_state=seed)
-    df_hc_bal = df_hc.sample(n=n_samples, random_state=seed)
-    df_balanced = pd.concat([df_pd_bal, df_hc_bal]).sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
-    # Stratified Split at SUBJECT Level
-    train_df, test_val_df = train_test_split(df_balanced, test_size=0.30, random_state=seed, stratify=df_balanced["label"])
-    val_df, test_df = train_test_split(test_val_df, test_size=0.50, random_state=seed, stratify=test_val_df["label"])
+    # Keep Val and Test balanced 50/50, and use ALL remaining subjects for Train
+    df_pd = df[df["label"] == 1].sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    df_hc = df[df["label"] == 0].sample(frac=1.0, random_state=seed).reset_index(drop=True)
 
+    n_eval_per_class = max(10, min(len(df_hc) // 5, 20))
+    val_df = pd.concat([df_pd.iloc[:n_eval_per_class], df_hc.iloc[:n_eval_per_class]]).sample(frac=1.0, random_state=seed)
+    test_df = pd.concat([
+        df_pd.iloc[n_eval_per_class:2 * n_eval_per_class],
+        df_hc.iloc[n_eval_per_class:2 * n_eval_per_class],
+    ]).sample(frac=1.0, random_state=seed)
+    train_df = pd.concat([
+        df_pd.iloc[2 * n_eval_per_class:],
+        df_hc.iloc[2 * n_eval_per_class:],
+    ]).sample(frac=1.0, random_state=seed)
+
+    all_used = pd.concat([train_df, val_df, test_df])
     splits = {
         "train": train_df["subject_id"].tolist(),
         "val": val_df["subject_id"].tolist(),
         "test": test_df["subject_id"].tolist(),
-        "labels": dict(zip(df_balanced["subject_id"], df_balanced["label"]))
+        "labels": dict(zip(all_used["subject_id"], all_used["label"]))
     }
 
     out_path = Path(out_json)
@@ -117,7 +126,7 @@ def create_patient_level_splits(manifest_csv=None,
     with open(out_path, "w") as f:
         json.dump(splits, f, indent=2)
 
-    print(f"50/50 Patient-level splits created successfully (Filtered {len(df_balanced)} subjects: {n_samples} PD vs {n_samples} HC):")
+    print(f"Patient-level splits created ({len(all_used)} subjects total):")
     print(f"  Train subjects: {len(splits['train'])} (PD: {train_df['label'].sum()}, HC: {len(train_df)-train_df['label'].sum()})")
     print(f"  Val subjects:   {len(splits['val'])} (PD: {val_df['label'].sum()}, HC: {len(val_df)-val_df['label'].sum()})")
     print(f"  Test subjects:  {len(splits['test'])} (PD: {test_df['label'].sum()}, HC: {len(test_df)-test_df['label'].sum()})")
@@ -143,14 +152,17 @@ def find_nifti_processed_dir():
 class MRISliceDataset(Dataset):
     """
     PyTorch Dataset loading 2.5D MRI slices from preprocessed 3D NIfTI volumes.
-    Supports Data Augmentation for training set generalization.
+    Uses multi-slice sampling during training to increase effective dataset diversity.
     """
-    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None, strict=True):
+    TRAIN_OFFSETS = [-10, -5, 0, 5, 10]
+
+    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None, strict=True, slices_per_subject=5):
         self.subject_ids = subject_ids
         self.labels = labels
         self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
         self.is_train = is_train
         self.strict = strict
+        self.slices_per_subject = slices_per_subject if is_train else 1
 
         if self.strict and len(self.subject_ids) > 0:
             missing = [s for s in self.subject_ids if not self._resolve_nifti_path(s).exists()]
@@ -167,8 +179,9 @@ class MRISliceDataset(Dataset):
             self.transform = T.Compose([
                 T.ToPILImage(),
                 T.Resize((224, 224)),
-                T.RandomRotation(degrees=10),
+                T.RandomAffine(degrees=8, translate=(0.04, 0.04), scale=(0.95, 1.05)),
                 T.RandomHorizontalFlip(p=0.5),
+                T.ColorJitter(brightness=0.1, contrast=0.1),
                 T.ToTensor(),
                 T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ])
@@ -190,10 +203,16 @@ class MRISliceDataset(Dataset):
         return file_path
 
     def __len__(self):
-        return len(self.subject_ids)
+        return len(self.subject_ids) * self.slices_per_subject
+
+    def get_sample_label(self, idx):
+        sub_id = self.subject_ids[idx // self.slices_per_subject]
+        return self.labels[sub_id]
 
     def __getitem__(self, idx):
-        sub_id = self.subject_ids[idx]
+        sub_idx = idx // self.slices_per_subject
+        slice_slot = idx % self.slices_per_subject
+        sub_id = self.subject_ids[sub_idx]
         label = self.labels[sub_id]
         
         file_path = self._resolve_nifti_path(sub_id)
@@ -207,8 +226,9 @@ class MRISliceDataset(Dataset):
         
         z_mid = arr.shape[0] // 2
         if self.is_train:
-            offset = np.random.randint(-2, 3)
-            z_mid = max(1, min(arr.shape[0] - 2, z_mid + offset))
+            base_off = self.TRAIN_OFFSETS[slice_slot % len(self.TRAIN_OFFSETS)]
+            jitter = np.random.randint(-2, 3)
+            z_mid = max(1, min(arr.shape[0] - 2, z_mid + base_off + jitter))
 
         slice1 = arr[max(0, z_mid - 1)]
         slice2 = arr[z_mid]
