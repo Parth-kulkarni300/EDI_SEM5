@@ -211,6 +211,29 @@ def find_nifti_processed_dir():
 
 
 SLICE_FRACS = (0.40, 0.45, 0.50, 0.55, 0.60)
+ORTHO_FRACS = (0.45, 0.50, 0.55)
+
+
+def extract_subject_ortho_uint8(nifti_path, fracs=ORTHO_FRACS, out_size=224):
+    """
+    Extract 3-plane orthogonal 2.5D triplets (Axial, Coronal, Sagittal) at multiple central depths.
+    Returns [3 * len(fracs), out_size, out_size, 3] uint8 (9 views for default fracs).
+    """
+    from PIL import Image
+    img = sitk.ReadImage(str(nifti_path))
+    arr = sitk.GetArrayFromImage(img)  # [Z, Y, X] in RAS
+
+    stacks = []
+    for axis in (0, 1, 2):
+        depth = arr.shape[axis]
+        step = max(1, depth // 40)
+        for frac in fracs:
+            center = int(round(frac * (depth - 1)))
+            triplet_u8 = extract_triplet_stack(arr, center, slice_axis=axis, step=step)
+            if triplet_u8.shape[0] != out_size or triplet_u8.shape[1] != out_size:
+                triplet_u8 = np.array(Image.fromarray(triplet_u8).resize((out_size, out_size), Image.BILINEAR))
+            stacks.append(triplet_u8)
+    return np.stack(stacks, axis=0)
 
 
 def extract_subject_bag_uint8(nifti_path, fracs=SLICE_FRACS, out_size=224):
@@ -232,7 +255,7 @@ def extract_subject_bag_uint8(nifti_path, fracs=SLICE_FRACS, out_size=224):
     return np.stack(stacks, axis=0)
 
 
-def prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS):
+def prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS, view_mode="ortho"):
     """Pre-extract 2.5D slice bags to uncompressed .npy files for ~50x faster GPU training."""
     data_dir = Path(data_dir)
     cache_dir = Path(cache_dir)
@@ -242,25 +265,28 @@ def prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS):
     if not missing:
         return
 
-    print(f"Building fast slice cache for {len(missing)} subjects in '{cache_dir}'...")
+    print(f"Building fast '{view_mode}' slice cache for {len(missing)} subjects in '{cache_dir}'...")
     for idx, sub_id in enumerate(missing, 1):
         nifti_path = data_dir / f"{sub_id}_prep.nii.gz"
         if not nifti_path.exists():
             nifti_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
         if not nifti_path.exists():
             continue
-        bag_u8 = extract_subject_bag_uint8(nifti_path, fracs=fracs)
+        if view_mode == "ortho":
+            bag_u8 = extract_subject_ortho_uint8(nifti_path)
+        else:
+            bag_u8 = extract_subject_bag_uint8(nifti_path, fracs=fracs)
         np.save(cache_dir / f"{sub_id}.npy", bag_u8)
-        if idx % 100 == 0 or idx == len(missing):
+        if idx % 50 == 0 or idx == len(missing):
             print(f"  Cached {idx}/{len(missing)} subjects...")
 
 
 class MRISliceDataset(Dataset):
     """
     PyTorch Dataset loading 2.5D MRI slice bags [K, 3, 224, 224] per subject.
-    Aligns slice axis & orientation with app.py and supports fast .npy caching.
+    Supports 'ortho' (Axial+Coronal+Sagittal) and 'axial' views with fast .npy caching.
     """
-    def __init__(self, subject_ids, labels, data_dir=None, cache_dir=None, is_train=False, transform=None, strict=True, bag_mode=True):
+    def __init__(self, subject_ids, labels, data_dir=None, cache_dir=None, is_train=False, transform=None, strict=True, bag_mode=True, view_mode="ortho"):
         self.subject_ids = subject_ids
         self.labels = labels
         self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
@@ -268,6 +294,7 @@ class MRISliceDataset(Dataset):
         self.is_train = is_train
         self.strict = strict
         self.bag_mode = bag_mode
+        self.view_mode = view_mode
 
         if self.strict and len(self.subject_ids) > 0:
             missing = [s for s in self.subject_ids if not self._resolve_nifti_path(s).exists()]
@@ -278,7 +305,7 @@ class MRISliceDataset(Dataset):
                 )
 
         if self.cache_dir is not None and len(self.subject_ids) > 0:
-            prepare_slice_cache(self.subject_ids, self.data_dir, self.cache_dir)
+            prepare_slice_cache(self.subject_ids, self.data_dir, self.cache_dir, view_mode=self.view_mode)
 
         if transform:
             self.transform = transform
@@ -319,6 +346,8 @@ class MRISliceDataset(Dataset):
             if self.strict:
                 raise FileNotFoundError(f"Missing preprocessed NIfTI file: {file_path}")
             return None
+        if self.view_mode == "ortho":
+            return extract_subject_ortho_uint8(file_path)
         return extract_subject_bag_uint8(file_path)
 
     def __len__(self):
