@@ -188,24 +188,26 @@ def train_and_evaluate(
     out_root.mkdir(parents=True, exist_ok=True)
     plots_dir.mkdir(parents=True, exist_ok=True)
 
-    # ── Load or Rebuild Splits (use all valid >=30-slice subjects) ──────────
+    # ── Load or Rebuild Splits (use all valid >=50-slice subjects) ──────────
     from src.dataset import find_nifti_processed_dir
     resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
-    resolved_cache_dir = Path(cache_dir) if cache_dir else (resolved_data_dir.parent / "slice_cache")
+    default_cache = Path("/content/slice_cache") if Path("/content").exists() else (resolved_data_dir.parent / "slice_cache")
+    resolved_cache_dir = Path(cache_dir) if cache_dir else default_cache
 
     splits_path = SPLITS_JSON if SPLITS_JSON.exists() else ALT_SPLITS
     splits = None
     if splits_path.exists() and not rebuild_splits:
         with open(splits_path, "r") as f:
             splits = json.load(f)
-        avail_count = len(list(resolved_data_dir.glob("*_prep.nii.gz"))) if resolved_data_dir.exists() else 0
-        used_count = len(splits["train"]) + len(splits["val"]) + len(splits["test"])
-        if avail_count > used_count + 50:
-            print(f"Found {avail_count} preprocessed volumes (vs {used_count} in old splits). Rebuilding splits...")
+        if splits.get("version") != 3:
+            print("Upgrading splits to v3 (min_depth=50 clean volumes)...")
             splits = None
 
     if splits is None:
-        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=30, seed=seed)
+        splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=50, seed=seed)
+        splits["version"] = 3
+        with open(SPLITS_JSON, "w") as f:
+            json.dump(splits, f, indent=2)
 
     # ── Filter splits to subjects that actually exist on disk ─────────────────
     for split_name in ["train", "val", "test"]:
@@ -383,13 +385,14 @@ def train_and_evaluate(
 
     best_thresh = 0.50
     best_score  = -1.0
-    for th in np.linspace(0.30, 0.70, 41):
+    for th in np.linspace(0.20, 0.85, 66):
         th_preds = [1 if p >= th else 0 for p in val_probs]
+        rec  = recall_score(val_targets_list, th_preds, zero_division=0)
+        spec = calculate_specificity(val_targets_list, th_preds)
         bal  = balanced_accuracy_score(val_targets_list, th_preds)
-        f1_t = f1_score(val_targets_list, th_preds, zero_division=0)
-        # Maximise Balanced Accuracy (Sensitivity + Specificity) / 2, tie-break with F1
-        score = bal + 0.05 * f1_t
-        if score >= best_score:
+        # Maximise Balanced Accuracy while penalising degenerate all-PD / all-HC thresholds
+        score = bal + 0.25 * min(rec, spec)
+        if score > best_score:
             best_score  = score
             best_thresh = th
 
