@@ -163,10 +163,27 @@ def train_and_evaluate(
     else:
         splits = create_patient_level_splits()
 
+    # ── Filter splits to subjects that actually exist on disk ─────────────────
+    from src.dataset import find_nifti_processed_dir
+    resolved_data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+    for split_name in ["train", "val", "test"]:
+        orig = splits[split_name]
+        kept = [s for s in orig if (resolved_data_dir / f"{s}_prep.nii.gz").exists()]
+        missing = len(orig) - len(kept)
+        if missing > 0:
+            print(f"[WARNING] {split_name}: skipping {missing} missing NIfTI files (using {len(kept)}/{len(orig)}).")
+        splits[split_name] = kept
+
+    if len(splits["train"]) == 0 or len(splits["val"]) == 0 or len(splits["test"]) == 0:
+        raise FileNotFoundError(
+            f"Not enough preprocessed NIfTI files found in '{resolved_data_dir}'. "
+            f"Found train={len(splits['train'])}, val={len(splits['val'])}, test={len(splits['test'])}."
+        )
+
     # ── Datasets & Loaders ────────────────────────────────────────────────────
-    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=data_dir, is_train=True)
-    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=data_dir, is_train=False)
-    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=data_dir, is_train=False)
+    train_ds = MRISliceDataset(splits["train"], splits["labels"], data_dir=resolved_data_dir, is_train=True)
+    val_ds   = MRISliceDataset(splits["val"],   splits["labels"], data_dir=resolved_data_dir, is_train=False)
+    test_ds  = MRISliceDataset(splits["test"],  splits["labels"], data_dir=resolved_data_dir, is_train=False)
 
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,  num_workers=num_workers)
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False, num_workers=num_workers)
