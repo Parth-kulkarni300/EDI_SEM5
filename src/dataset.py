@@ -1,235 +1,168 @@
-import os
 import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
-from pathlib import Path
 import SimpleITK as sitk
 import torch
-from torch.utils.data import Dataset, DataLoader
-from sklearn.model_selection import train_test_split
-import torchvision.transforms as T
+import torch.nn.functional as F
+from torch.utils.data import Dataset
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-def find_summary_csv():
-    candidates = [
-        BASE_DIR / "data" / "preprocessing_summary.csv",
-        Path("d:/SEM5_EDI/data/preprocessing_summary.csv"),
-        Path("d:/EDI_PPMI_dataset/data/preprocessing_summary.csv")
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return candidates[0]
-
-def find_ppmi_dir():
-    candidates = [
-        BASE_DIR / "PPMI",
-        Path("d:/EDI_PPMI_dataset/PPMI"),
-        BASE_DIR / "raw_dataset" / "PPMI",
-        Path("d:/SEM5_EDI/raw_dataset/PPMI")
-    ]
-    for c in candidates:
-        if c.exists() and len(os.listdir(c)) > 0:
-            return c
-    return candidates[0]
 
 def find_manifest_csv():
     candidates = [
-        BASE_DIR / "dataset_manifest.csv",
-        Path("d:/SEM5_EDI/dataset_manifest.csv"),
-        Path("d:/EDI_PPMI_dataset/dataset_manifest.csv")
+        BASE_DIR / "data" / "EDI_PPMI_9_21_2026.csv",
+        Path("/content/EDI_PPMI_9_21_2026.csv"),
+        Path("/content/drive/MyDrive/EDI_PPMI_9_21_2026.csv"),
+        Path("/content/drive/MyDrive/NeuroLens_Data/EDI_PPMI_9_21_2026.csv"),
     ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return candidates[0]
+    for p in candidates:
+        if p.exists():
+            return p
+    for root in [Path("/content"), Path("/content/drive/MyDrive")]:
+        if root.exists():
+            matches = list(root.rglob("EDI_PPMI_9_21_2026.csv"))
+            if matches:
+                return matches[0]
+    raise FileNotFoundError("Could not locate EDI_PPMI_9_21_2026.csv")
 
-def create_patient_level_splits(manifest_csv=None,
-                                ppmi_dir=None,
-                                summary_csv=None,
-                                out_json=None,
-                                seed=42):
-    """
-    Creates strict patient/subject level train/val/test splits to avoid data leakage.
-    """
-    if manifest_csv is None:
-        manifest_csv = find_manifest_csv()
-    if ppmi_dir is None:
-        ppmi_dir = find_ppmi_dir()
-    if summary_csv is None:
-        summary_csv = find_summary_csv()
-    if out_json is None:
-        out_json = BASE_DIR / "data" / "dataset_splits.json"
 
-    manifest = pd.read_csv(manifest_csv)
-    
-    valid_subjects = set()
-    if os.path.exists(summary_csv):
-        summary_df = pd.read_csv(summary_csv)
-        for _, row in summary_df.iterrows():
-            sub = str(row["subject_id"]).strip()
-            prep_size_str = str(row["prep_size"])
-            try:
-                dims = [int(x.strip()) for x in prep_size_str.strip("()[]").split(",") if x.strip()]
-                depth = min(dims)
-                if depth >= 15:
-                    valid_subjects.add(sub)
-            except Exception:
-                valid_subjects.add(sub)
-    else:
-        valid_subjects = set(os.listdir(ppmi_dir))
+def find_nifti_processed_dir():
+    candidates = [
+        Path("/content/nifti_processed"),
+        BASE_DIR / "data" / "nifti_processed",
+        Path("/content/drive/MyDrive/nifti_processed"),
+    ]
+    for p in candidates:
+        if p.exists() and any(p.glob("*_prep.nii.gz")):
+            return p
+    raise FileNotFoundError("Could not locate nifti_processed directory")
 
-    records = []
-    for sub in sorted(valid_subjects):
-        match = manifest[manifest["subject_id"].astype(str) == str(sub)]
-        if len(match) > 0:
-            diag_str = str(match.iloc[0]["diagnosis"])
-            label = 1 if "Parkinson" in diag_str else 0
+
+def _extract_subject_bag_uint8(nii_path, view_mode="ortho", img_size=224):
+    img = sitk.ReadImage(str(nii_path))
+    arr = sitk.GetArrayFromImage(img).astype(np.float32)  # (D, H, W)
+
+    nz = arr[arr > 0]
+    if nz.size > 0:
+        lo, hi = np.percentile(nz, [1.0, 99.5])
+        if hi > lo:
+            arr = np.clip(arr, lo, hi)
+            arr = (arr - lo) / (hi - lo)
         else:
-            continue
-        records.append({"subject_id": sub, "diagnosis": diag_str, "label": label})
+            arr = np.zeros_like(arr)
+    else:
+        arr = np.zeros_like(arr)
 
-    df = pd.DataFrame(records).drop_duplicates(subset=["subject_id"])
-    
-    # Enforce 50/50 Class Balance (Equal number of PD and Healthy Control subjects)
-    df_pd = df[df["label"] == 1]
-    df_hc = df[df["label"] == 0]
-    n_samples = min(len(df_pd), len(df_hc))
-    
-    df_pd_bal = df_pd.sample(n=n_samples, random_state=seed)
-    df_hc_bal = df_hc.sample(n=n_samples, random_state=seed)
-    df_balanced = pd.concat([df_pd_bal, df_hc_bal]).sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    d, h, w = arr.shape
+    fracs = (0.42, 0.50, 0.58)
+    triplets = []
 
-    # Stratified Split at SUBJECT Level
-    train_df, test_val_df = train_test_split(df_balanced, test_size=0.30, random_state=seed, stratify=df_balanced["label"])
-    val_df, test_df = train_test_split(test_val_df, test_size=0.50, random_state=seed, stratify=test_val_df["label"])
+    def make_triplet(axis, idx):
+        size = (d, h, w)[axis]
+        i0 = max(0, min(size - 1, idx - 1))
+        i1 = max(0, min(size - 1, idx))
+        i2 = max(0, min(size - 1, idx + 1))
+        if axis == 0:
+            sl = np.stack([arr[i0, :, :], arr[i1, :, :], arr[i2, :, :]], axis=0)
+        elif axis == 1:
+            sl = np.stack([arr[:, i0, :], arr[:, i1, :], arr[:, i2, :]], axis=0)
+        else:
+            sl = np.stack([arr[:, :, i0], arr[:, :, i1], arr[:, :, i2]], axis=0)
+        t = torch.from_numpy(sl).unsqueeze(0)  # (1, 3, H_p, W_p)
+        t = F.interpolate(t, size=(img_size, img_size), mode="bilinear", align_corners=False).squeeze(0)
+        return (t.clamp(0.0, 1.0) * 255.0).to(torch.uint8)
 
-    splits = {
-        "train": train_df["subject_id"].tolist(),
-        "val": val_df["subject_id"].tolist(),
-        "test": test_df["subject_id"].tolist(),
-        "labels": dict(zip(df_balanced["subject_id"], df_balanced["label"]))
-    }
+    axes = (0, 1, 2) if view_mode == "ortho" else (0,)
+    for ax in axes:
+        dim_len = (d, h, w)[ax]
+        for f in fracs:
+            triplets.append(make_triplet(ax, int(round(dim_len * f))))
 
-    out_path = Path(out_json)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w") as f:
-        json.dump(splits, f, indent=2)
+    return torch.stack(triplets, dim=0)  # (K, 3, 224, 224) uint8
 
-    print(f"50/50 Patient-level splits created successfully (Filtered {len(df_balanced)} subjects: {n_samples} PD vs {n_samples} HC):")
-    print(f"  Train subjects: {len(splits['train'])} (PD: {train_df['label'].sum()}, HC: {len(train_df)-train_df['label'].sum()})")
-    print(f"  Val subjects:   {len(splits['val'])} (PD: {val_df['label'].sum()}, HC: {len(val_df)-val_df['label'].sum()})")
-    print(f"  Test subjects:  {len(splits['test'])} (PD: {test_df['label'].sum()}, HC: {len(test_df)-test_df['label'].sum()})")
-    print(f"Saved splits to {out_json}")
-
-    return splits
 
 class MRISliceDataset(Dataset):
-    """
-    PyTorch Dataset loading 2.5D MRI slices from preprocessed 3D NIfTI volumes.
-    Supports Data Augmentation for training set generalization.
-    """
-    def __init__(self, subject_ids, labels, data_dir=None, is_train=False, transform=None):
-        self.subject_ids = subject_ids
-        self.labels = labels
-        self.data_dir = Path(data_dir) if data_dir else BASE_DIR / "data" / "nifti_processed"
+    def __init__(
+        self,
+        subject_ids,
+        labels_dict,
+        data_dir=None,
+        cache_dir=None,
+        is_train=False,
+        bag_mode=True,
+        view_mode="ortho",
+    ):
+        self.subject_ids = [str(s) for s in subject_ids]
+        self.labels_dict = labels_dict
+        self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
+        self.cache_dir = Path(cache_dir) if cache_dir else (BASE_DIR / "data" / f"{view_mode}_cache")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.is_train = is_train
+        self.bag_mode = bag_mode
+        self.view_mode = view_mode
 
-        if transform:
-            self.transform = transform
-        elif is_train:
-            # Data Augmentation pipeline for Generalization
-            self.transform = T.Compose([
-                T.ToPILImage(),
-                T.Resize((224, 224)),
-                T.RandomRotation(degrees=10),
-                T.RandomHorizontalFlip(p=0.5),
-                T.ToTensor(),
-                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-            ])
-        else:
-            # Deterministic pipeline for Val / Test
-            self.transform = T.Compose([
-                T.ToPILImage(),
-                T.Resize((224, 224)),
-                T.ToTensor(),
-                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-            ])
+        self.mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+        self.std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+
+        missing = [s for s in self.subject_ids if not (self.cache_dir / f"{s}.pt").exists()]
+        if missing:
+            print(f"Building fast '{self.view_mode}' slice cache for {len(missing)} subjects in '{self.cache_dir}'...")
+            for idx, sub in enumerate(missing, 1):
+                nii_path = self.data_dir / f"{sub}_prep.nii.gz"
+                bag = _extract_subject_bag_uint8(nii_path, view_mode=self.view_mode)
+                torch.save(bag, self.cache_dir / f"{sub}.pt")
+                if idx % 50 == 0 or idx == len(missing):
+                    print(f"  Cached {idx}/{len(missing)} subjects...")
 
     def __len__(self):
         return len(self.subject_ids)
 
+    def _load_bag(self, idx):
+        sub = self.subject_ids[idx]
+        bag = torch.load(self.cache_dir / f"{sub}.pt", weights_only=True).to(torch.float32) / 255.0
+        return bag, int(self.labels_dict[sub])
+
+    def _normalize(self, bag):
+        return (bag - self.mean) / self.std
+
     def __getitem__(self, idx):
-        sub_id = self.subject_ids[idx]
-        label = self.labels[sub_id]
-        
-        file_path = self.data_dir / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
-            file_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
-            return torch.zeros((3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
-
-        img = sitk.ReadImage(str(file_path))
-        arr = sitk.GetArrayFromImage(img)
-        
-        z_mid = arr.shape[0] // 2
+        bag, label = self._load_bag(idx)
         if self.is_train:
-            offset = np.random.randint(-2, 3)
-            z_mid = max(1, min(arr.shape[0] - 2, z_mid + offset))
-
-        slice1 = arr[max(0, z_mid - 1)]
-        slice2 = arr[z_mid]
-        slice3 = arr[min(arr.shape[0] - 1, z_mid + 1)]
-
-        slice_stacked = np.stack([slice1, slice2, slice3], axis=-1)
-        
-        s_min, s_max = slice_stacked.min(), slice_stacked.max()
-        if s_max > s_min:
-            slice_uint8 = ((slice_stacked - s_min) / (s_max - s_min) * 255.0).astype(np.uint8)
-        else:
-            slice_uint8 = np.zeros_like(slice_stacked, dtype=np.uint8)
-
-        img_tensor = self.transform(slice_uint8)
-        return img_tensor, torch.tensor(label, dtype=torch.long)
+            if torch.rand(1).item() < 0.5:
+                bag = torch.flip(bag, dims=[-1])
+            contrast = 0.9 + 0.2 * torch.rand(1).item()
+            brightness = -0.05 + 0.10 * torch.rand(1).item()
+            bag = (bag * contrast + brightness).clamp(0.0, 1.0)
+        return self._normalize(bag), torch.tensor(label, dtype=torch.long)
 
     def get_volume_triplets(self, idx):
-        sub_id = self.subject_ids[idx]
-        label = self.labels[sub_id]
-        
-        file_path = self.data_dir / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
-            file_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
-        if not file_path.exists():
-            return torch.zeros((1, 3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)
+        bag, label = self._load_bag(idx)
+        return self._normalize(bag), torch.tensor(label, dtype=torch.long)
 
-        img = sitk.ReadImage(str(file_path))
-        arr = sitk.GetArrayFromImage(img)
-        
-        z_mid = arr.shape[0] // 2
-        offsets = [-6, -3, 0, 3, 6]
-        triplet_tensors = []
 
-        for off in offsets:
-            z_curr = max(1, min(arr.shape[0] - 2, z_mid + off))
-            s1 = arr[max(0, z_curr - 1)]
-            s2 = arr[z_curr]
-            s3 = arr[min(arr.shape[0] - 1, z_curr + 1)]
-            stacked = np.stack([s1, s2, s3], axis=-1)
-            
-            s_min, s_max = stacked.min(), stacked.max()
-            if s_max > s_min:
-                slice_u8 = ((stacked - s_min) / (s_max - s_min) * 255.0).astype(np.uint8)
-            else:
-                slice_u8 = np.zeros_like(stacked, dtype=np.uint8)
-
-            t = self.transform(slice_u8)
-            triplet_tensors.append(t)
-
-        volume_tensor = torch.stack(triplet_tensors, dim=0) # [3, 3, 224, 224]
-        return volume_tensor, torch.tensor(label, dtype=torch.long)
-
-if __name__ == "__main__":
-    splits = create_patient_level_splits()
-    train_dataset = MRISliceDataset(splits["train"], splits["labels"])
-    print(f"Sample dataset size: {len(train_dataset)}")
+def create_patient_level_splits(seed=42):
+    manifest = pd.read_csv(find_manifest_csv())
+    data_dir = find_nifti_processed_dir()
+    subs, labels = [], {}
+    for _, row in manifest.iterrows():
+        sub = str(row["subject_id"]).strip()
+        if (data_dir / f"{sub}_prep.nii.gz").exists():
+            subs.append(sub)
+            labels[sub] = 1 if "Parkinson" in str(row["diagnosis"]) else 0
+    rng = np.random.default_rng(seed)
+    subs = np.array(subs)
+    rng.shuffle(subs)
+    n = len(subs)
+    n_tr, n_va = int(0.7 * n), int(0.15 * n)
+    splits = {
+        "train": subs[:n_tr].tolist(),
+        "val": subs[n_tr:n_tr + n_va].tolist(),
+        "test": subs[n_tr + n_va:].tolist(),
+        "labels": labels,
+    }
+    out = BASE_DIR / "data" / "dataset_splits.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(splits, indent=2))
+    return splits
