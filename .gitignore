@@ -13,8 +13,10 @@ build/
 venv/
 .env/
 env/
+pd/
 
 # Large model weights (too big for GitHub without LFS)
+*.pth
 data/best_resnet18.pth
 
 # Large dataset folders (raw MRI data - do NOT commit to GitHub)

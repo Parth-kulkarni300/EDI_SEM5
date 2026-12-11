@@ -20,12 +20,19 @@ from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from src.model import NeuroLensEnsemble, build_model, load_ensemble_checkpoint
-from src.dataset import find_manifest_csv
+from src.dataset import find_manifest_csv, ORTHO_FRACS
+from src.explainability import (
+    PLANE_NAMES,
+    explain_mri_volume,
+    extract_ortho_bag_with_metadata,
+    load_convnext_checkpoint_auto,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 ENSEMBLE_PATH = DATA_DIR / "best_ensemble.pth"
 MODEL_PATH = DATA_DIR / "best_convnext_tiny.pth"
+ROOT_MODEL_PATH = BASE_DIR / "best_convnext_tiny.pth"
 METRICS_PATH = DATA_DIR / "midsem_test_metrics.csv"
 PREP_DIR = DATA_DIR / "nifti_processed"
 RAW_DIR = DATA_DIR / "nifti_raw"
@@ -33,13 +40,14 @@ SPLITS_PATH = DATA_DIR / "dataset_splits.json"
 
 app = FastAPI(
     title="NeuroLens AI — Clinical Parkinson's Detection Engine",
-    description="3D MRI Preprocessing, 2.5D ConvNeXt-Tiny Inference, and Explainable AI Visualizer",
-    version="2.0.0"
+    description="3D MRI Preprocessing, 2.5D ConvNeXt-Tiny Inference, and Multi-Plane Explainable AI Visualizer",
+    version="2.1.0"
 )
 
 # Global variables
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 model = None
+model_description = "No Model Loaded"
 eval_transform = T.Compose([
     T.ToPILImage(),
     T.Resize((224, 224)),
@@ -60,17 +68,16 @@ def get_decision_threshold(default=0.50):
 
 
 def load_ai_model():
-    global model
-    if ENSEMBLE_PATH.exists():
-        model, payload = load_ensemble_checkpoint(ENSEMBLE_PATH, device=device)
-        print(f"Loaded NeuroLens Unified Ensemble ({payload['archs']}) from {ENSEMBLE_PATH}")
-    elif MODEL_PATH.exists():
-        model = build_model(num_classes=2, pretrained=False, device=device, arch="convnext_tiny")
-        model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
-        model.eval()
-        print(f"Loaded NeuroLens ConvNeXt-Tiny model weights from {MODEL_PATH}")
+    global model, model_description
+    ckpt_candidates = [ENSEMBLE_PATH, MODEL_PATH, ROOT_MODEL_PATH]
+    ckpt_path = next((p for p in ckpt_candidates if p.exists()), None)
+    if ckpt_path is not None:
+        model, model_description = load_convnext_checkpoint_auto(ckpt_path=ckpt_path, device=device)
+        print(f"Loaded {model_description}")
     else:
-        print(f"Warning: No model file found at {ENSEMBLE_PATH} or {MODEL_PATH}")
+        model = None
+        model_description = "No Checkpoint Found"
+        print(f"Warning: No model file found at {ENSEMBLE_PATH}, {MODEL_PATH}, or {ROOT_MODEL_PATH}")
 
 @app.on_event("startup")
 def startup_event():
@@ -128,7 +135,7 @@ def render_slice_b64(arr_2d, overlay=None, cmap="gray", title=None):
     ax.imshow(arr_2d, cmap=cmap, aspect="equal")
     if overlay is not None:
         overlay_masked = np.ma.masked_where(overlay <= 0.05, overlay)
-        ax.imshow(overlay_masked, cmap="jet", alpha=0.6, aspect="equal")
+        ax.imshow(overlay_masked, cmap="jet", alpha=0.58, aspect="equal", vmin=0.0, vmax=1.0)
 
     ax.axis("off")
     if title:
@@ -141,114 +148,144 @@ def render_slice_b64(arr_2d, overlay=None, cmap="gray", title=None):
     buf.seek(0)
     return "data:image/png;base64," + base64.b64encode(buf.read()).decode("utf-8")
 
-def run_model_inference(prep_nifti_path, target_slice=None):
+
+def run_model_inference(prep_nifti_path, target_slice=None, method="gradcam++"):
     img = sitk.ReadImage(str(prep_nifti_path))
     arr = sitk.GetArrayFromImage(img)
+    threshold = float(getattr(model, "threshold", get_decision_threshold(default=0.50)))
 
-    # Determine slice depth dimension
-    if arr.shape[2] < min(arr.shape[0], arr.shape[1]):
-        total_slices = arr.shape[2]
-    elif arr.shape[0] < min(arr.shape[1], arr.shape[2]):
-        total_slices = arr.shape[0]
-    else:
-        total_slices = arr.shape[2]
+    if model is None:
+        _, views_meta = extract_ortho_bag_with_metadata(arr, fracs=ORTHO_FRACS, out_size=224, override_axial_slice=target_slice)
+        planes_payload = {}
+        for plane, idx in (("axial", 1), ("coronal", 4), ("sagittal", 7)):
+            m = views_meta[idx]
+            ns = m["norm_slice"]
+            zeros = np.zeros_like(ns)
+            ov = render_slice_b64(ns, overlay=zeros, title=f"{m['plane_label']} Grad-CAM++ (No Weights)")
+            planes_payload[plane] = {
+                "slice_idx": m["slice_idx"],
+                "total_slices": m["total_slices"],
+                "weight_pct": 33.3,
+                "view_weight_pct": 11.1,
+                "containment_pct": 0.0,
+                "overlay_b64": ov,
+                "raw_b64": render_slice_b64(ns, cmap="gray", title=f"Raw {m['plane_label']} T1 Slice"),
+                "hc_overlay_b64": ov,
+            }
+        ax_meta = views_meta[1]
+        ax_norm = ax_meta["norm_slice"]
+        return {
+            "prediction": "Model Not Loaded",
+            "confidence": 50.0,
+            "prob_pd": 50.0,
+            "prob_hc": 50.0,
+            "threshold": round(threshold, 3),
+            "current_slice": ax_meta["slice_idx"],
+            "slices_count": ax_meta["total_slices"],
+            "raw_b64": planes_payload["axial"]["raw_b64"],
+            "prep_b64": render_slice_b64(ax_norm * (ax_norm > 0.05), cmap="bone", title="Skull-Stripped Brain Mask"),
+            "overlay_b64": planes_payload["axial"]["overlay_b64"],
+            "axial_overlay_b64": planes_payload["axial"]["overlay_b64"],
+            "coronal_overlay_b64": planes_payload["coronal"]["overlay_b64"],
+            "sagittal_overlay_b64": planes_payload["sagittal"]["overlay_b64"],
+            "contrast_overlay_b64": planes_payload["axial"]["overlay_b64"],
+            "model_mode": "unloaded",
+            "attention_source": "none",
+            "xai_method": method,
+            "plane_importance": {"axial": 33.4, "coronal": 33.3, "sagittal": 33.3},
+            "top_plane": "axial",
+            "top_plane_label": "Axial",
+            "planes": planes_payload,
+            "ensemble_breakdown": None,
+            "faithfulness": {"brain_containment_pct": 0.0},
+            "explanation_summary": "No ConvNeXt-Tiny checkpoint found. Place best_convnext_tiny.pth or best_ensemble.pth in data/ or project root.",
+        }
 
-    z_mid = target_slice if target_slice is not None else total_slices // 2
-    z_mid = max(2, min(total_slices - 3, z_mid))
+    xai = explain_mri_volume(
+        model=model,
+        arr=arr,
+        device=device,
+        target_slice=target_slice,
+        threshold=threshold,
+        method=method,
+        include_counterfactual=True,
+        run_faithfulness=True,
+    )
 
-    # Extract 2.5D slice triplet
-    slice1 = extract_axial_slice(arr, z_mid - 2)
-    slice2 = extract_axial_slice(arr, z_mid)
-    slice3 = extract_axial_slice(arr, z_mid + 2)
+    planes_payload = {}
+    for plane in PLANE_NAMES:
+        pdata = xai["planes"][plane]
+        ns = pdata["norm_slice"]
+        ov_pd = render_slice_b64(
+            ns,
+            overlay=pdata["cam_pd"],
+            title=f"{pdata['plane_label']} PD Saliency ({pdata['weight_pct']:.1f}% attn)",
+        )
+        ov_hc = render_slice_b64(
+            ns,
+            overlay=pdata["cam_hc"] if pdata["cam_hc"] is not None else pdata["cam_pd"],
+            title=f"{pdata['plane_label']} HC Counterfactual",
+        )
+        planes_payload[plane] = {
+            "slice_idx": pdata["slice_idx"],
+            "total_slices": pdata["total_slices"],
+            "weight_pct": pdata["weight_pct"],
+            "view_weight_pct": pdata["view_weight_pct"],
+            "containment_pct": pdata["containment_pct"],
+            "overlay_b64": ov_pd,
+            "raw_b64": render_slice_b64(ns, cmap="gray", title=f"Raw {pdata['plane_label']} T1 Slice"),
+            "hc_overlay_b64": ov_hc,
+        }
 
-    stacked = np.stack([slice1, slice2, slice3], axis=-1)
-    slice_u8 = (stacked * 255.0).astype(np.uint8)
+    ax_pdata = xai["planes"]["axial"]
+    ax_norm = ax_pdata["norm_slice"]
+    top_pdata = xai["planes"][xai["top_plane"]]
+    contrast_map = top_pdata["cam_contrast"] if top_pdata["cam_contrast"] is not None else top_pdata["cam_pd"]
 
-    t = eval_transform(slice_u8).unsqueeze(0).to(device)
+    raw_b64 = render_slice_b64(ax_norm, cmap="gray", title="Raw Axial T1 Slice")
+    prep_b64 = render_slice_b64(ax_norm * (ax_norm > 0.05), cmap="bone", title="Skull-Stripped Axial Mask")
+    contrast_b64 = render_slice_b64(
+        top_pdata["norm_slice"],
+        overlay=contrast_map,
+        title=f"{top_pdata['plane_label']} PD−HC Contrast Saliency",
+    )
 
-    # ── Real Grad-CAM via ConvNeXt-Tiny Stage 4 hooks ────────────────────
-    gradcam_map = None
-    if model is not None:
-        # Storage for hook outputs
-        _activations = {}
-        _gradients   = {}
-
-        def _save_activation(module, inp, out):
-            _activations["stage4"] = out.detach()
-            out.register_hook(lambda grad: _gradients.setdefault("stage4", grad.detach()))
-
-        # Register hook on final spatial stage (ConvNeXt-Tiny or ResNet18 within ensemble/single model)
-        target_layer = None
-        if isinstance(model, NeuroLensEnsemble):
-            for cam_arch in ("convnext_tiny", "resnet18"):
-                if cam_arch in model.models:
-                    target_layer = model.models[cam_arch].get_gradcam_target_layer()
-                    break
-        else:
-            target_layer = model.get_gradcam_target_layer()
-
-        hook_fwd = target_layer.register_forward_hook(_save_activation) if target_layer is not None else None
-
-        # Forward pass WITH grad (no torch.no_grad here)
-        model.eval()
-        t_grad = t.clone().requires_grad_(True)
-        outputs = model(t_grad)
-        probs_t = torch.softmax(outputs, dim=1).squeeze(0)
-        probs   = probs_t.detach().cpu().numpy()
-
-        if hook_fwd is not None:
-            pred_class_idx = int(np.argmax(probs))
-            model.zero_grad()
-            outputs[0, pred_class_idx].backward()
-            hook_fwd.remove()
-
-            gradients   = _gradients["stage4"]
-            activations = _activations["stage4"]
-            weights     = gradients.mean(dim=[2, 3], keepdim=True)
-            cam = F.relu((weights * activations).sum(dim=1, keepdim=True))
-            cam_min, cam_max = cam.min(), cam.max()
-            if cam_max > cam_min:
-                cam = (cam - cam_min) / (cam_max - cam_min + 1e-8)
-            else:
-                cam = torch.zeros_like(cam)
-
-            norm_slice_tmp = extract_axial_slice(arr, z_mid)
-            h_orig, w_orig = norm_slice_tmp.shape
-            cam_up = F.interpolate(
-                cam, size=(h_orig, w_orig), mode="bilinear", align_corners=False
-            )
-            gradcam_map = cam_up.squeeze().cpu().numpy()
-    else:
-        probs = np.array([0.5, 0.5])
-    # ─────────────────────────────────────────────────────────────────────
-
-    prob_hc = float(probs[0])
-    prob_pd = float(probs[1])
-
-    threshold = getattr(model, "threshold", get_decision_threshold(default=0.50))
-    prediction = "Parkinson's Disease" if prob_pd >= threshold else "Healthy Control"
-    confidence = float(max(prob_pd, prob_hc) * 100.0)
-
-    # Render images
-    norm_slice = extract_axial_slice(arr, z_mid)
-
-    # Use real Grad-CAM map; fall back gracefully if not available
-    heatmap = gradcam_map if gradcam_map is not None else np.zeros_like(norm_slice)
-
-    raw_b64  = render_slice_b64(norm_slice, cmap="gray", title="Raw Axial T1 Slice")
-    prep_b64 = render_slice_b64(norm_slice * (norm_slice > 0.05), cmap="bone", title="Skull-Stripped Brain Mask")
-    overlay_b64 = render_slice_b64(norm_slice, overlay=heatmap, title="Grad-CAM — Parkinson's Feature Saliency")
+    view_labels = [
+        f"{p.capitalize()} {int(f * 100)}%"
+        for p in PLANE_NAMES
+        for f in ORTHO_FRACS
+    ]
+    view_weights_detail = [
+        {"label": lbl, "weight_pct": round(w * 100.0, 1)}
+        for lbl, w in zip(view_labels, xai["view_weights"])
+    ]
 
     return {
-        "prediction": prediction,
-        "confidence": round(confidence, 1),
-        "prob_pd": round(prob_pd * 100.0, 1),
-        "prob_hc": round(prob_hc * 100.0, 1),
-        "current_slice": z_mid,
-        "slices_count": total_slices,
+        "prediction": xai["prediction"],
+        "confidence": xai["confidence"],
+        "prob_pd": xai["prob_pd"],
+        "prob_hc": xai["prob_hc"],
+        "threshold": xai["threshold"],
+        "current_slice": ax_pdata["slice_idx"],
+        "slices_count": ax_pdata["total_slices"],
         "raw_b64": raw_b64,
         "prep_b64": prep_b64,
-        "overlay_b64": overlay_b64
+        "overlay_b64": planes_payload["axial"]["overlay_b64"],
+        "axial_overlay_b64": planes_payload["axial"]["overlay_b64"],
+        "coronal_overlay_b64": planes_payload["coronal"]["overlay_b64"],
+        "sagittal_overlay_b64": planes_payload["sagittal"]["overlay_b64"],
+        "contrast_overlay_b64": contrast_b64,
+        "model_mode": xai["model_mode"],
+        "attention_source": xai["attention_source"],
+        "xai_method": f"{xai['method'].upper()} (Stage 3 14x14 + Stage 4 7x7)",
+        "plane_importance": xai["plane_importance"],
+        "view_weights": view_weights_detail,
+        "top_plane": xai["top_plane"],
+        "top_plane_label": xai["top_plane_label"],
+        "planes": planes_payload,
+        "ensemble_breakdown": xai["ensemble_breakdown"],
+        "faithfulness": xai["faithfulness"],
+        "explanation_summary": xai["summary_text"],
     }
 
 @app.get("/api/sample_subjects")
@@ -296,6 +333,7 @@ def predict_sample(subject_id: str, slice_idx: int = None):
     return result
 
 @app.post("/api/predict_upload")
+@app.post("/api/predict")
 async def predict_upload(file: UploadFile = File(...)):
     if not file.filename.endswith((".nii", ".nii.gz")):
         raise HTTPException(status_code=400, detail="Only .nii or .nii.gz 3D NIfTI MRI volume files are supported.")
@@ -559,20 +597,24 @@ def get_frontend():
 
         .meta-grid {
             display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 16px;
-            margin-bottom: 24px;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 14px;
+            margin-bottom: 20px;
+        }
+
+        @media (max-width: 1100px) {
+            .meta-grid { grid-template-columns: repeat(2, 1fr); }
         }
 
         .meta-box {
             background: rgba(0, 0, 0, 0.4);
             border: 1px solid var(--card-border);
             border-radius: 14px;
-            padding: 16px;
+            padding: 14px 16px;
         }
 
         .meta-label {
-            font-size: 0.78rem;
+            font-size: 0.74rem;
             color: var(--text-muted);
             margin-bottom: 4px;
             text-transform: uppercase;
@@ -580,9 +622,118 @@ def get_frontend():
         }
 
         .meta-val {
-            font-size: 1.1rem;
+            font-size: 1.08rem;
             font-weight: 700;
             color: #fff;
+        }
+
+        .xai-panel-grid {
+            display: grid;
+            grid-template-columns: 1.25fr 1fr;
+            gap: 18px;
+            margin-bottom: 24px;
+        }
+
+        @media (max-width: 1100px) {
+            .xai-panel-grid { grid-template-columns: 1fr; }
+        }
+
+        .xai-card {
+            background: rgba(15, 23, 42, 0.65);
+            border: 1px solid rgba(6, 182, 212, 0.25);
+            border-radius: 16px;
+            padding: 18px;
+        }
+
+        .xai-card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+            gap: 10px;
+        }
+
+        .xai-card-title {
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: #e2e8f0;
+        }
+
+        .xai-mode-pill {
+            font-size: 0.72rem;
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 20px;
+            background: rgba(6, 182, 212, 0.16);
+            border: 1px solid rgba(6, 182, 212, 0.4);
+            color: #22d3ee;
+            white-space: nowrap;
+        }
+
+        .xai-summary-text {
+            font-size: 0.88rem;
+            line-height: 1.55;
+            color: #cbd5e1;
+            margin-bottom: 12px;
+        }
+
+        .chip-row {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+
+        .xai-chip {
+            font-size: 0.75rem;
+            font-weight: 600;
+            padding: 4px 10px;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid var(--card-border);
+            color: #cbd5e1;
+        }
+
+        .plane-bar-row {
+            margin-bottom: 10px;
+        }
+
+        .plane-bar-row:last-child {
+            margin-bottom: 0;
+        }
+
+        .plane-bar-head {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.82rem;
+            font-weight: 600;
+            color: #cbd5e1;
+            margin-bottom: 5px;
+        }
+
+        .plane-bar-track {
+            height: 10px;
+            width: 100%;
+            background: rgba(255, 255, 255, 0.08);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+
+        .plane-bar-fill {
+            height: 100%;
+            border-radius: 999px;
+            transition: width 0.35s ease;
+        }
+
+        .bar-axial { background: linear-gradient(90deg, #06b6d4, #3b82f6); }
+        .bar-coronal { background: linear-gradient(90deg, #8b5cf6, #ec4899); }
+        .bar-sagittal { background: linear-gradient(90deg, #10b981, #06b6d4); }
+
+        .ensemble-box {
+            margin-top: 12px;
+            padding-top: 10px;
+            border-top: 1px solid var(--card-border);
+            font-size: 0.78rem;
+            color: #94a3b8;
         }
 
         .eval-banner {
@@ -916,34 +1067,117 @@ def get_frontend():
 
                 <div class="meta-grid">
                     <div class="meta-box">
-                        <div class="meta-label">AI Diagnostic Confidence</div>
+                        <div class="meta-label">PD Probability</div>
+                        <div class="meta-val" id="valProbPD">-- %</div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label">AI Model Confidence</div>
                         <div class="meta-val" id="valConf">-- %</div>
                     </div>
                     <div class="meta-box">
-                        <div class="meta-label">Volume Slice Layers</div>
-                        <div class="meta-val" id="valSlices">-- Slices</div>
+                        <div class="meta-label">Top Contributing Plane</div>
+                        <div class="meta-val" id="valTopPlane">--</div>
+                    </div>
+                    <div class="meta-box">
+                        <div class="meta-label">Brain-Mask Focus Ratio</div>
+                        <div class="meta-val" id="valBrainFocus">-- %</div>
                     </div>
                 </div>
 
-                <div class="section-title" style="margin-bottom: 16px;">
-                    🔍 Visual Preprocessing & Grad-CAM Attention Heatmap
+                <div class="xai-panel-grid">
+                    <div class="xai-card">
+                        <div class="xai-card-header">
+                            <div class="xai-card-title">🧠 Clinical Explainability Summary</div>
+                            <div class="xai-mode-pill" id="xaiModePill">ConvNeXt-Tiny Multi-Scale</div>
+                        </div>
+                        <div class="xai-summary-text" id="xaiSummaryText">
+                            Select a subject or upload a 3D NIfTI volume to inspect Stage 3 + Stage 4 Grad-CAM++ saliency and faithfulness verification.
+                        </div>
+                        <div class="chip-row" id="faithChips">
+                            <span class="xai-chip" id="chipDelAuc">Deletion AUC: --</span>
+                            <span class="xai-chip" id="chipInsAuc">Insertion AUC: --</span>
+                            <span class="xai-chip" id="chipTop20Drop">Top-20% PD Drop: --</span>
+                            <span class="xai-chip" id="chipSlices">Axial Slices: --</span>
+                        </div>
+                        <div class="ensemble-box" id="ensembleBreakdownBox" style="display:none;"></div>
+                    </div>
+
+                    <div class="xai-card">
+                        <div class="xai-card-header">
+                            <div class="xai-card-title">📊 View-Attention / Plane Importance</div>
+                            <div class="xai-mode-pill" id="attnSourcePill">Ortho 9-View</div>
+                        </div>
+                        <div class="plane-bar-row">
+                            <div class="plane-bar-head">
+                                <span>Axial Plane (Superior–Inferior)</span>
+                                <span id="pctAxial">-- %</span>
+                            </div>
+                            <div class="plane-bar-track">
+                                <div class="plane-bar-fill bar-axial" id="barAxial" style="width: 33%;"></div>
+                            </div>
+                        </div>
+                        <div class="plane-bar-row">
+                            <div class="plane-bar-head">
+                                <span>Coronal Plane (Anterior–Posterior)</span>
+                                <span id="pctCoronal">-- %</span>
+                            </div>
+                            <div class="plane-bar-track">
+                                <div class="plane-bar-fill bar-coronal" id="barCoronal" style="width: 33%;"></div>
+                            </div>
+                        </div>
+                        <div class="plane-bar-row">
+                            <div class="plane-bar-head">
+                                <span>Sagittal Plane (Left–Right)</span>
+                                <span id="pctSagittal">-- %</span>
+                            </div>
+                            <div class="plane-bar-track">
+                                <div class="plane-bar-fill bar-sagittal" id="barSagittal" style="width: 34%;"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="section-title" style="margin-bottom: 14px;">
+                    🎯 Multi-Plane Grad-CAM++ (Stage 3 + Stage 4 Parkinson's Saliency)
+                </div>
+
+                <div class="visual-grid">
+                    <div class="visual-box" onclick="openZoomModal(document.getElementById('imgOverlay').src, 'Axial Grad-CAM++ Saliency')">
+                        <div class="zoom-badge">🔍 Click to Zoom</div>
+                        <img id="imgOverlay" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
+                        <div class="visual-cap" id="capAxial">Axial Grad-CAM++</div>
+                    </div>
+                    <div class="visual-box" onclick="openZoomModal(document.getElementById('imgCoronalOverlay').src, 'Coronal Grad-CAM++ Saliency')">
+                        <div class="zoom-badge">🔍 Click to Zoom</div>
+                        <img id="imgCoronalOverlay" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
+                        <div class="visual-cap" id="capCoronal">Coronal Grad-CAM++</div>
+                    </div>
+                    <div class="visual-box" onclick="openZoomModal(document.getElementById('imgSagittalOverlay').src, 'Sagittal Grad-CAM++ Saliency')">
+                        <div class="zoom-badge">🔍 Click to Zoom</div>
+                        <img id="imgSagittalOverlay" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
+                        <div class="visual-cap" id="capSagittal">Sagittal Grad-CAM++</div>
+                    </div>
+                </div>
+
+                <div class="section-title" style="margin-bottom: 14px;">
+                    🔬 MRI Preprocessing &amp; Counterfactual Contrast Diagnostics
                 </div>
 
                 <div class="visual-grid">
                     <div class="visual-box" onclick="openZoomModal(document.getElementById('imgRaw').src, 'Raw Axial T1 Slice')">
                         <div class="zoom-badge">🔍 Click to Zoom</div>
                         <img id="imgRaw" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
-                        <div class="visual-cap">Raw T1 Axial Slice (256x256)</div>
+                        <div class="visual-cap">Raw T1 Axial Slice</div>
                     </div>
                     <div class="visual-box" onclick="openZoomModal(document.getElementById('imgPrep').src, 'Skull-Stripped Brain Mask')">
                         <div class="zoom-badge">🔍 Click to Zoom</div>
                         <img id="imgPrep" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
                         <div class="visual-cap">Skull-Stripped Brain Mask</div>
                     </div>
-                    <div class="visual-box" onclick="openZoomModal(document.getElementById('imgOverlay').src, 'Substantia Nigra Grad-CAM Heatmap')">
+                    <div class="visual-box" onclick="openZoomModal(document.getElementById('imgContrast').src, 'PD minus HC Contrast Saliency')">
                         <div class="zoom-badge">🔍 Click to Zoom</div>
-                        <img id="imgOverlay" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
-                        <div class="visual-cap">Substantia Nigra Heatmap</div>
+                        <img id="imgContrast" src="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='200' height='200' viewBox='0 0 200 200'><rect width='200' height='200' fill='%23000'/></svg>">
+                        <div class="visual-cap">PD − HC Contrast Saliency</div>
                     </div>
                 </div>
 
@@ -1057,8 +1291,15 @@ def get_frontend():
 
         function updateUI(data) {
             document.getElementById('subjectTitle').innerText = "Subject " + data.subject_id;
+            document.getElementById('valProbPD').innerText = (data.prob_pd !== undefined ? data.prob_pd : "--") + "%";
             document.getElementById('valConf').innerText = data.confidence + "%";
-            document.getElementById('valSlices').innerText = data.slices_count + " Slices";
+            document.getElementById('valTopPlane').innerText = data.top_plane_label
+                ? `${data.top_plane_label} (${data.plane_importance[data.top_plane]}%)`
+                : "--";
+
+            const faith = data.faithfulness || {};
+            document.getElementById('valBrainFocus').innerText =
+                (faith.brain_containment_pct !== undefined ? faith.brain_containment_pct : "--") + "%";
 
             totalSlicesCount = data.slices_count;
             const slider = document.getElementById('sliceRange');
@@ -1076,9 +1317,63 @@ def get_frontend():
                 pill.className = "result-pill pill-hc";
             }
 
+            const modeLabels = {
+                "ensemble": "Unified Ensemble + ConvNeXt XAI",
+                "convnext_bag_attention": "9-View Gated Attention",
+                "convnext_single_view_fallback": "Single-View Fallback (9-View Eval)",
+                "unloaded": "No Model Loaded"
+            };
+            document.getElementById('xaiModePill').innerText = modeLabels[data.model_mode] || data.model_mode || "ConvNeXt-Tiny XAI";
+            document.getElementById('attnSourcePill').innerText =
+                data.attention_source === "learned_view_attention" ? "Learned View-Attention" : "Per-View Confidence";
+            document.getElementById('xaiSummaryText').innerText = data.explanation_summary || "";
+
+            document.getElementById('chipDelAuc').innerText =
+                "Deletion AUC: " + (faith.deletion_auc !== undefined ? faith.deletion_auc : "--");
+            document.getElementById('chipInsAuc').innerText =
+                "Insertion AUC: " + (faith.insertion_auc !== undefined ? faith.insertion_auc : "--");
+            document.getElementById('chipTop20Drop').innerText =
+                "Top-20% PD Drop: " + (faith.top20_deletion_drop !== undefined ? (faith.top20_deletion_drop * 100).toFixed(1) + "%" : "--");
+            document.getElementById('chipSlices').innerText = "Axial Slices: " + data.slices_count;
+
+            const ensBox = document.getElementById('ensembleBreakdownBox');
+            if (Array.isArray(data.ensemble_breakdown) && data.ensemble_breakdown.length > 0) {
+                ensBox.style.display = 'block';
+                ensBox.innerHTML = '<strong>Ensemble Backbone Contributions:</strong> ' +
+                    data.ensemble_breakdown.map(b => `${b.arch} (w=${b.weight_pct}%, PD=${b.prob_pd_pct}%)`).join(' · ');
+            } else {
+                ensBox.style.display = 'none';
+            }
+
+            const pi = data.plane_importance || { axial: 33.4, coronal: 33.3, sagittal: 33.3 };
+            document.getElementById('pctAxial').innerText = pi.axial + "%";
+            document.getElementById('pctCoronal').innerText = pi.coronal + "%";
+            document.getElementById('pctSagittal').innerText = pi.sagittal + "%";
+            document.getElementById('barAxial').style.width = Math.min(100, Math.max(0, pi.axial)) + "%";
+            document.getElementById('barCoronal').style.width = Math.min(100, Math.max(0, pi.coronal)) + "%";
+            document.getElementById('barSagittal').style.width = Math.min(100, Math.max(0, pi.sagittal)) + "%";
+
             document.getElementById('imgRaw').src = data.raw_b64;
             document.getElementById('imgPrep').src = data.prep_b64;
-            document.getElementById('imgOverlay').src = data.overlay_b64;
+            document.getElementById('imgOverlay').src = data.axial_overlay_b64 || data.overlay_b64;
+            document.getElementById('imgCoronalOverlay').src = data.coronal_overlay_b64 || data.overlay_b64;
+            document.getElementById('imgSagittalOverlay').src = data.sagittal_overlay_b64 || data.overlay_b64;
+            document.getElementById('imgContrast').src = data.contrast_overlay_b64 || data.overlay_b64;
+
+            if (data.planes) {
+                if (data.planes.axial) {
+                    document.getElementById('capAxial').innerText =
+                        `Axial Grad-CAM++ (Slice ${data.planes.axial.slice_idx}/${data.planes.axial.total_slices} · ${pi.axial}%)`;
+                }
+                if (data.planes.coronal) {
+                    document.getElementById('capCoronal').innerText =
+                        `Coronal Grad-CAM++ (Slice ${data.planes.coronal.slice_idx}/${data.planes.coronal.total_slices} · ${pi.coronal}%)`;
+                }
+                if (data.planes.sagittal) {
+                    document.getElementById('capSagittal').innerText =
+                        `Sagittal Grad-CAM++ (Slice ${data.planes.sagittal.slice_idx}/${data.planes.sagittal.total_slices} · ${pi.sagittal}%)`;
+                }
+            }
         }
 
         // Modal Lightbox Zoom functions
