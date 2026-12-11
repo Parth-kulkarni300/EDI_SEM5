@@ -1,6 +1,6 @@
 # 🧠 NeuroLens AI — Parkinson's Disease Detection via Explainable AI
 
-A deep learning-based system that analyzes 3D brain MRI scans and detects **Parkinson's Disease** using ResNet18 with **Grad-CAM explainability**.
+A deep learning-based system that analyzes 3D brain MRI scans and detects **Parkinson's Disease** using **ConvNeXt-Tiny** with **Grad-CAM explainability**.
 
 ---
 
@@ -9,7 +9,7 @@ A deep learning-based system that analyzes 3D brain MRI scans and detects **Park
 | Item | Details |
 |------|---------|
 | **Dataset** | PPMI (Parkinson's Progression Markers Initiative) |
-| **Model** | ResNet18 (Transfer Learning, 2.5D slice triplet input) |
+| **Model** | ConvNeXt-Tiny (Transfer Learning, 2.5D Ortho3 slice triplet input) |
 | **Input** | 3D Brain MRI (NIfTI `.nii.gz` format) |
 | **Output** | PD / HC classification + Confidence + Heatmap |
 | **Framework** | PyTorch + FastAPI + SimpleITK |
@@ -23,10 +23,10 @@ sem5_edi/
 ├── app.py                        # FastAPI web application
 ├── dataset_manifest.csv          # PPMI subject metadata
 ├── src/
-│   ├── model.py                  # ResNet18 model architecture
+│   ├── model.py                  # ConvNeXt-Tiny model architecture
 │   ├── dataset.py                # MRISliceDataset + patient-level splits
 │   ├── preprocess_mri.py         # Full MRI preprocessing pipeline
-│   ├── train.py                  # Training loop + evaluation
+│   ├── train.py                  # Training loop + 5-fold CV evaluation
 │   └── generate_all_midsem_plots.py  # 8 evaluation plots generator
 └── data/
     ├── dataset_splits.json       # Train/Val/Test subject splits
@@ -75,12 +75,12 @@ python src/preprocess_mri.py
 python src/train.py
 ```
 
-- **Architecture:** ResNet18 with frozen backbone (Transfer Learning from ImageNet)
-- **Input:** 2.5D — 3 adjacent axial slices stacked as RGB (224×224×3)
-- **Optimizer:** AdamW (lr=5e-4, weight_decay=1e-2)
+- **Architecture:** ConvNeXt-Tiny (ImageNet-1K pretrained, LayerNorm, Stochastic Depth)
+- **Input:** 2.5D Ortho3 — 9 orthogonal slice triplets (Axial, Coronal, Sagittal; 224×224×3 each)
+- **Optimizer:** AdamW with differential LR & weight decay exclusion for LayerNorm/biases
 - **Scheduler:** Cosine Annealing LR
-- **Loss:** CrossEntropyLoss with class weights (PD is penalized more for misses)
-- **Evaluation:** Volume-level multi-triplet voting (5 triplets per subject)
+- **Loss:** CrossEntropyLoss with class weights & label smoothing
+- **Evaluation:** 5-fold stratified patient-level CV with horizontal-flip TTA
 
 ---
 
@@ -126,5 +126,5 @@ Generates 8 plots in `data/plots/`:
 
 ## 📝 Note on Model Weights & Dataset
 
-> ⚠️ The trained model (`data/best_resnet18.pth`) and raw MRI NIfTI files are **NOT included** in this repository due to file size limits.
+> ⚠️ The trained model (`data/best_convnext_tiny.pth`) and raw MRI NIfTI files are **NOT included** in this repository due to file size limits.
 > Contact the team for access to the pretrained weights or download the PPMI dataset from [ppmi-info.org](https://www.ppmi-info.org).

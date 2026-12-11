@@ -28,7 +28,7 @@ def generate_all_plots():
     
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     splits_path = BASE_DIR / "data" / "dataset_splits.json"
-    model_path = BASE_DIR / "data" / "best_resnet18.pth"
+    model_path = BASE_DIR / "data" / "best_convnext_tiny.pth"
     
     if not splits_path.exists() or not model_path.exists():
         print("Error: Splits or model file not found!")
@@ -38,7 +38,7 @@ def generate_all_plots():
         splits = json.load(f)
 
     test_ds = MRISliceDataset(splits["test"], splits["labels"], is_train=False)
-    model = build_model(num_classes=2, pretrained=False, device=device)
+    model = build_model(num_classes=2, pretrained=False, device=device, arch="convnext_tiny")
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
 
@@ -147,7 +147,7 @@ def generate_all_plots():
     fig, ax = plt.subplots(figsize=(6, 5), dpi=300)
     fig.patch.set_facecolor("#07090e")
     ax.set_facecolor("#07090e")
-    ax.plot(fpr, tpr, color="#06b6d4", lw=3, label=f"NeuroLens ResNet18 (AUC = {auc_score:.3f})")
+    ax.plot(fpr, tpr, color="#06b6d4", lw=3, label=f"NeuroLens ConvNeXt-Tiny (AUC = {auc_score:.3f})")
     ax.plot([0, 1], [0, 1], color="#64748b", lw=1.5, linestyle="--", label="Random Classifier (AUC = 0.50)")
     ax.set_title("③ & ⑤ Receiver Operating Characteristic (ROC) Curve", color="#f8fafc", fontsize=11, fontweight="bold", pad=10)
     ax.set_xlabel("False Positive Rate (1 - Specificity)", color="#94a3b8")
@@ -181,7 +181,7 @@ def generate_all_plots():
                     color="white" if cm[i, j] > cm.max() / 2 else "#cbd5e1",
                     fontsize=16, fontweight="bold")
 
-    ax.set_title("④ ResNet18 Confusion Matrix (Test Set)", color="#f8fafc", fontsize=11, fontweight="bold", pad=10)
+    ax.set_title("④ ConvNeXt-Tiny Confusion Matrix (Test Set)", color="#f8fafc", fontsize=11, fontweight="bold", pad=10)
     ax.set_xlabel("Predicted Label", color="#94a3b8")
     ax.set_ylabel("True Clinical Label", color="#94a3b8")
     plt.tight_layout()

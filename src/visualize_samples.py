@@ -44,14 +44,14 @@ def generate_comparison_plot(subject_id="101480",
     axes[1].axis("off")
     plt.colorbar(im1, ax=axes[1], fraction=0.046, pad=0.04)
 
-    # 3. 2.5D Stacked ResNet Input
+    # 3. 2.5D Stacked ConvNeXt-Tiny Input
     slice_rgb = np.stack([arr_prep[z_prep-1], arr_prep[z_prep], arr_prep[z_prep+1]], axis=-1)
     # Min-max scale for display
     s_min, s_max = slice_rgb.min(), slice_rgb.max()
     slice_rgb_norm = (slice_rgb - s_min) / (s_max - s_min + 1e-8)
     
     axes[2].imshow(slice_rgb_norm)
-    axes[2].set_title("3. 2.5D 3-Channel Input\n(ResNet18 Input Tensor)", fontsize=11, fontweight="bold")
+    axes[2].set_title("3. 2.5D 3-Channel Input\n(ConvNeXt-Tiny Input Tensor)", fontsize=11, fontweight="bold")
     axes[2].axis("off")
 
     plt.tight_layout()

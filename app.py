@@ -24,15 +24,16 @@ from src.dataset import find_manifest_csv
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
-MODEL_PATH = DATA_DIR / "best_resnet18.pth"
+MODEL_PATH = DATA_DIR / "best_convnext_tiny.pth"
+METRICS_PATH = DATA_DIR / "midsem_test_metrics.csv"
 PREP_DIR = DATA_DIR / "nifti_processed"
 RAW_DIR = DATA_DIR / "nifti_raw"
 SPLITS_PATH = DATA_DIR / "dataset_splits.json"
 
 app = FastAPI(
     title="NeuroLens AI — Clinical Parkinson's Detection Engine",
-    description="3D MRI Preprocessing, 2.5D ResNet18 Inference, and Explainable AI Visualizer",
-    version="1.4.0"
+    description="3D MRI Preprocessing, 2.5D ConvNeXt-Tiny Inference, and Explainable AI Visualizer",
+    version="2.0.0"
 )
 
 # Global variables
@@ -45,13 +46,25 @@ eval_transform = T.Compose([
     T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
 ])
 
+
+def get_decision_threshold(default=0.50):
+    if METRICS_PATH.exists():
+        try:
+            df = pd.read_csv(METRICS_PATH)
+            if "Threshold" in df.columns and len(df) > 0:
+                return float(df.iloc[0]["Threshold"])
+        except Exception:
+            pass
+    return default
+
+
 def load_ai_model():
     global model
     if MODEL_PATH.exists():
-        model = build_model(num_classes=2, pretrained=False, device=device)
+        model = build_model(num_classes=2, pretrained=False, device=device, arch="convnext_tiny")
         model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
         model.eval()
-        print(f"Loaded NeuroLens ResNet18 model weights from {MODEL_PATH}")
+        print(f"Loaded NeuroLens ConvNeXt-Tiny model weights from {MODEL_PATH}")
     else:
         print(f"Warning: Model file not found at {MODEL_PATH}")
 
@@ -149,7 +162,7 @@ def run_model_inference(prep_nifti_path, target_slice=None):
 
     t = eval_transform(slice_u8).unsqueeze(0).to(device)
 
-    # ── Real Grad-CAM via ResNet18 layer4 hooks ──────────────────────────
+    # ── Real Grad-CAM via ConvNeXt-Tiny Stage 4 hooks ────────────────────
     gradcam_map = None
     if model is not None:
         # Storage for hook outputs
@@ -157,14 +170,12 @@ def run_model_inference(prep_nifti_path, target_slice=None):
         _gradients   = {}
 
         def _save_activation(module, inp, out):
-            _activations["layer4"] = out.detach()
+            _activations["stage4"] = out.detach()
+            out.register_hook(lambda grad: _gradients.setdefault("stage4", grad.detach()))
 
-        def _save_gradient(module, grad_in, grad_out):
-            _gradients["layer4"] = grad_out[0].detach()
-
-        # Register hooks on the last convolutional block (layer4)
-        hook_fwd = model.backbone.layer4.register_forward_hook(_save_activation)
-        hook_bwd = model.backbone.layer4.register_full_backward_hook(_save_gradient)
+        # Register hook on ConvNeXt-Tiny's final spatial stage (features[-1])
+        target_layer = model.get_gradcam_target_layer()
+        hook_fwd = target_layer.register_forward_hook(_save_activation)
 
         # Forward pass WITH grad (no torch.no_grad here)
         model.eval()
@@ -178,13 +189,12 @@ def run_model_inference(prep_nifti_path, target_slice=None):
         model.zero_grad()
         outputs[0, pred_class_idx].backward()
 
-        # Remove hooks
+        # Remove forward hook
         hook_fwd.remove()
-        hook_bwd.remove()
 
         # Grad-CAM: global-average-pool the gradients over the spatial dims
-        gradients   = _gradients["layer4"]          # [1, C, H', W']
-        activations = _activations["layer4"]         # [1, C, H', W']
+        gradients   = _gradients["stage4"]          # [1, C, H', W']
+        activations = _activations["stage4"]         # [1, C, H', W']
         weights     = gradients.mean(dim=[2, 3], keepdim=True)  # [1, C, 1, 1]
 
         # Weighted combination of activation maps → ReLU (keep only positive influence)
@@ -212,7 +222,8 @@ def run_model_inference(prep_nifti_path, target_slice=None):
     prob_hc = float(probs[0])
     prob_pd = float(probs[1])
 
-    prediction = "Parkinson's Disease" if prob_pd >= 0.46 else "Healthy Control"
+    threshold = get_decision_threshold(default=0.50)
+    prediction = "Parkinson's Disease" if prob_pd >= threshold else "Healthy Control"
     confidence = float(max(prob_pd, prob_hc) * 100.0)
 
     # Render images
@@ -818,7 +829,7 @@ def get_frontend():
         </div>
         <div class="badge-active">
             <div class="badge-dot"></div>
-            PyTorch ResNet18 Active (100% Real PPMI Dataset)
+            PyTorch ConvNeXt-Tiny Active (100% Real PPMI Dataset)
         </div>
     </header>
 
@@ -883,7 +894,7 @@ def get_frontend():
             <div class="loader" id="loader">
                 <div class="spinner"></div>
                 <div style="font-size: 1.1rem; font-weight: 600; margin-bottom: 6px;">Processing 3D Brain MRI Volume...</div>
-                <div style="font-size: 0.85rem; color: var(--text-muted);">Executing RAS Reorientation -> 1mm Isotropic Resampling -> Otsu Skull-Stripping -> ResNet18 Inference</div>
+                <div style="font-size: 0.85rem; color: var(--text-muted);">Executing RAS Reorientation -> 1mm Isotropic Resampling -> Otsu Skull-Stripping -> ConvNeXt-Tiny Inference</div>
             </div>
 
             <div id="resultsContent">
