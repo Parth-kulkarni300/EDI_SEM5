@@ -9,10 +9,14 @@ dist/
 build/
 *.egg
 
-# Virtual environments
+# Virtual environments & secrets
 venv/
 .env/
 env/
+.env
+.env.*
+!.env.example
+!.env.local.example
 
 # Large model weights (too big for GitHub without LFS)
 data/best_resnet18.pth

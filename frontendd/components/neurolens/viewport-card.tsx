@@ -1,0 +1,205 @@
+'use client'
+
+import { Box, Layers, Maximize2 } from 'lucide-react'
+import { useState } from 'react'
+import type { Prediction } from '@/lib/neurolens/types'
+import { cn } from '@/lib/utils'
+import { Brain3DViewer } from './brain-3d-viewer'
+import { IconButton } from './icon-button'
+import { ImageStack } from './image-stack'
+import { SliceScrubber } from './slice-scrubber'
+import { ZoomLightbox } from './zoom-lightbox'
+
+type ViewportMode = '3d' | 'side' | 'overlay' | 'skull'
+
+const VIEWPORT_MODES: { value: ViewportMode; label: string; icon?: typeof Box }[] = [
+  { value: '3d', label: '360° 3D Brain', icon: Box },
+  { value: 'side', label: '2D Slices (3 Views)', icon: Layers },
+  { value: 'overlay', label: 'Grad-CAM 2D' },
+  { value: 'skull', label: 'Skull-Stripped' },
+]
+
+const INLINE_SINGLE_SIZE = 'h-[min(56dvh,560px)] w-auto shrink-0'
+const EXPANDED_SINGLE_SIZE = 'h-[min(72dvh,820px)] w-auto shrink-0'
+const GRAD_CAM_ALT = 'Layer4 Grad-CAM overlay on skull-stripped axial slice'
+
+type ViewportCanvasProps = {
+  prediction: Prediction
+  mode: Exclude<ViewportMode, '3d'>
+  overlayOpacity: number
+  showRoi: boolean
+  isExpanded?: boolean
+}
+
+function ViewportCanvas2D({ prediction, mode, overlayOpacity, showRoi, isExpanded = false }: ViewportCanvasProps) {
+  if (mode === 'side') {
+    return (
+      <div className="grid gap-3 sm:grid-cols-3">
+        <ImageStack baseSrc={prediction.rawSrc} alt="Raw axial T1 MRI slice" label="Raw T1 Axial" />
+        <ImageStack baseSrc={prediction.prepSrc} alt="Skull-stripped axial slice" label="Skull-Stripped" />
+        <ImageStack
+          baseSrc={prediction.prepSrc}
+          overlaySrc={prediction.overlaySrc}
+          overlayOpacity={overlayOpacity}
+          showRoi={showRoi}
+          alt={GRAD_CAM_ALT}
+          label="Layer4 Grad-CAM"
+        />
+      </div>
+    )
+  }
+
+  const isOverlay = mode === 'overlay'
+
+  return (
+    <div className="flex justify-center">
+      <ImageStack
+        className={isExpanded ? EXPANDED_SINGLE_SIZE : INLINE_SINGLE_SIZE}
+        baseSrc={prediction.prepSrc}
+        overlaySrc={isOverlay ? prediction.overlaySrc : undefined}
+        overlayOpacity={overlayOpacity}
+        showRoi={isOverlay && showRoi}
+        alt={isOverlay ? GRAD_CAM_ALT : 'Skull-stripped axial slice'}
+        label={isOverlay ? 'Layer4 Grad-CAM' : 'Skull-Stripped'}
+      />
+    </div>
+  )
+}
+
+type ViewportCardProps = {
+  prediction: Prediction
+  sliceValue: number
+  isSliceLocked: boolean
+  isSliceUpdating: boolean
+  onSliceChange: (slice: number) => void
+}
+
+export function ViewportCard({
+  prediction,
+  sliceValue,
+  isSliceLocked,
+  isSliceUpdating,
+  onSliceChange,
+}: ViewportCardProps) {
+  const [mode, setMode] = useState<ViewportMode>('3d')
+  const [overlayOpacity, setOverlayOpacity] = useState(75)
+  const [showRoi, setShowRoi] = useState(true)
+  const [isExpanded, setIsExpanded] = useState(false)
+  const is2D = mode !== '3d'
+  const isOpacityEnabled = mode === 'side' || mode === 'overlay'
+
+  return (
+    <section aria-labelledby="viewport-heading" className="glass-panel min-w-0 space-y-5 rounded-2xl p-4 md:p-5">
+      <div className="flex flex-wrap items-center gap-3">
+        <h2 id="viewport-heading" className="sr-only">
+          3D and 2D Radiology Viewport
+        </h2>
+        <div
+          role="group"
+          aria-label="Viewport mode"
+          className="inline-flex flex-wrap rounded-lg border border-white/10 bg-black/30 p-1"
+        >
+          {VIEWPORT_MODES.map((option) => {
+            const isActive = option.value === mode
+            const Icon = option.icon
+            return (
+              <button
+                key={option.value}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => setMode(option.value)}
+                className={cn(
+                  'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition',
+                  isActive
+                    ? 'bg-slate-100 text-slate-950'
+                    : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-100',
+                )}
+              >
+                {Icon ? <Icon className="size-3.5" aria-hidden /> : null}
+                {option.label}
+              </button>
+            )
+          })}
+        </div>
+
+        {is2D ? (
+          <div className="ml-auto flex flex-wrap items-center gap-3">
+            <label
+              className={cn('flex items-center gap-2 text-xs text-slate-300', !isOpacityEnabled && 'opacity-40')}
+            >
+              Heatmap
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={overlayOpacity}
+                disabled={!isOpacityEnabled}
+                onChange={(event) => setOverlayOpacity(Number(event.target.value))}
+                className="w-24 accent-blue-500"
+              />
+              <span className="w-9 font-mono text-slate-100">{`${overlayOpacity}%`}</span>
+            </label>
+            <button
+              type="button"
+              aria-pressed={showRoi}
+              disabled={!isOpacityEnabled}
+              onClick={() => setShowRoi((current) => !current)}
+              className={cn(
+                'h-8 rounded-lg border px-3 text-xs font-medium transition disabled:opacity-40',
+                showRoi
+                  ? 'border-blue-500/45 bg-blue-500/15 text-blue-200'
+                  : 'border-white/12 text-slate-300 hover:text-white',
+              )}
+            >
+              SNpc ROI
+            </button>
+            <IconButton label="Open fullscreen viewport" onClick={() => setIsExpanded(true)}>
+              <Maximize2 className="size-4" aria-hidden />
+            </IconButton>
+          </div>
+        ) : null}
+      </div>
+
+      {mode === '3d' ? (
+        <Brain3DViewer
+          verdict={prediction.verdict}
+          probPdPct={prediction.probPdPct}
+          saliency={prediction.saliencySummary}
+          prepSrc={prediction.prepSrc}
+          overlaySrc={prediction.overlaySrc}
+        />
+      ) : (
+        <>
+          <div className="overflow-hidden rounded-xl border border-white/10 bg-black/70 p-3">
+            <ViewportCanvas2D
+              prediction={prediction}
+              mode={mode}
+              overlayOpacity={overlayOpacity}
+              showRoi={showRoi}
+            />
+          </div>
+          <SliceScrubber
+            value={sliceValue}
+            sliceCount={prediction.slicesCount}
+            disabled={isSliceLocked}
+            isUpdating={isSliceUpdating}
+            onChange={onSliceChange}
+          />
+        </>
+      )}
+
+      {isExpanded && mode !== '3d' ? (
+        <ZoomLightbox title="2D Axial MRI & Grad-CAM" onClose={() => setIsExpanded(false)}>
+          <ViewportCanvas2D
+            prediction={prediction}
+            mode={mode}
+            overlayOpacity={overlayOpacity}
+            showRoi={showRoi}
+            isExpanded
+          />
+        </ZoomLightbox>
+      ) : null}
+    </section>
+  )
+}
