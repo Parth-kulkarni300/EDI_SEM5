@@ -281,12 +281,44 @@ def prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS, vie
             print(f"  Cached {idx}/{len(missing)} subjects...")
 
 
+def preload_slice_cache(subject_ids, data_dir, cache_dir, fracs=SLICE_FRACS, view_mode="ortho"):
+    """
+    Ensure .npy slice cache exists on disk and preload all [K, 3, 224, 224] uint8 tensors
+    into RAM once so multi-fold / multi-model training has zero per-epoch disk I/O.
+    """
+    data_dir = Path(data_dir)
+    cache_dir = Path(cache_dir)
+    prepare_slice_cache(subject_ids, data_dir, cache_dir, fracs=fracs, view_mode=view_mode)
+
+    memory_cache = {}
+    total_bytes = 0
+    for sub_id in subject_ids:
+        cache_path = cache_dir / f"{sub_id}.npy"
+        if cache_path.exists():
+            bag_u8 = np.load(cache_path)
+        else:
+            nifti_path = data_dir / f"{sub_id}_prep.nii.gz"
+            if not nifti_path.exists():
+                nifti_path = Path("d:/EDI_PPMI_dataset/data/nifti_processed") / f"{sub_id}_prep.nii.gz"
+            if not nifti_path.exists():
+                continue
+            bag_u8 = extract_subject_ortho_uint8(nifti_path) if view_mode == "ortho" else extract_subject_bag_uint8(nifti_path, fracs=fracs)
+
+        # Store contiguous [K, 3, H, W] uint8 tensor in RAM (~1.35 MB per 9-view subject)
+        t_chw = torch.from_numpy(np.ascontiguousarray(bag_u8.transpose(0, 3, 1, 2))).clone()
+        memory_cache[sub_id] = t_chw
+        total_bytes += t_chw.numel() * t_chw.element_size()
+
+    print(f"Preloaded {len(memory_cache)} '{view_mode}' slice bags into RAM ({total_bytes / (1024 ** 2):.1f} MB).")
+    return memory_cache
+
+
 class MRISliceDataset(Dataset):
     """
     PyTorch Dataset loading 2.5D MRI slice bags [K, 3, 224, 224] per subject.
-    Supports 'ortho' (Axial+Coronal+Sagittal) and 'axial' views with fast .npy caching.
+    Supports 'ortho' (Axial+Coronal+Sagittal) and 'axial' views with fast .npy & RAM caching.
     """
-    def __init__(self, subject_ids, labels, data_dir=None, cache_dir=None, is_train=False, transform=None, strict=True, bag_mode=True, view_mode="ortho"):
+    def __init__(self, subject_ids, labels, data_dir=None, cache_dir=None, is_train=False, transform=None, strict=True, bag_mode=True, view_mode="ortho", memory_cache=None, raw_uint8=False):
         self.subject_ids = subject_ids
         self.labels = labels
         self.data_dir = Path(data_dir) if data_dir else find_nifti_processed_dir()
@@ -295,8 +327,10 @@ class MRISliceDataset(Dataset):
         self.strict = strict
         self.bag_mode = bag_mode
         self.view_mode = view_mode
+        self.memory_cache = memory_cache
+        self.raw_uint8 = raw_uint8
 
-        if self.strict and len(self.subject_ids) > 0:
+        if self.strict and len(self.subject_ids) > 0 and self.memory_cache is None:
             missing = [s for s in self.subject_ids if not self._resolve_nifti_path(s).exists()]
             if len(missing) == len(self.subject_ids):
                 raise FileNotFoundError(
@@ -304,7 +338,7 @@ class MRISliceDataset(Dataset):
                     f"Pass --data-dir or set NEUROLENS_DATA_DIR to your nifti_processed folder."
                 )
 
-        if self.cache_dir is not None and len(self.subject_ids) > 0:
+        if self.cache_dir is not None and len(self.subject_ids) > 0 and self.memory_cache is None:
             prepare_slice_cache(self.subject_ids, self.data_dir, self.cache_dir, view_mode=self.view_mode)
 
         if transform:
@@ -336,6 +370,9 @@ class MRISliceDataset(Dataset):
         return file_path
 
     def _load_bag_uint8(self, sub_id):
+        if self.memory_cache is not None and sub_id in self.memory_cache:
+            return self.memory_cache[sub_id].permute(0, 2, 3, 1).numpy()
+
         if self.cache_dir is not None:
             cache_path = self.cache_dir / f"{sub_id}.npy"
             if cache_path.exists():
@@ -350,6 +387,14 @@ class MRISliceDataset(Dataset):
             return extract_subject_ortho_uint8(file_path)
         return extract_subject_bag_uint8(file_path)
 
+    def _get_bag_chw_uint8(self, sub_id):
+        if self.memory_cache is not None and sub_id in self.memory_cache:
+            return self.memory_cache[sub_id]
+        bag_u8 = self._load_bag_uint8(sub_id)
+        if bag_u8 is None:
+            return None
+        return torch.from_numpy(np.ascontiguousarray(bag_u8.transpose(0, 3, 1, 2)))
+
     def __len__(self):
         return len(self.subject_ids)
 
@@ -359,9 +404,21 @@ class MRISliceDataset(Dataset):
     def __getitem__(self, idx):
         sub_id = self.subject_ids[idx]
         label = self.labels[sub_id]
+        expected_k = 3 * len(ORTHO_FRACS) if self.view_mode == "ortho" else len(SLICE_FRACS)
+
+        if self.raw_uint8:
+            bag_t = self._get_bag_chw_uint8(sub_id)
+            if bag_t is None:
+                shape = (expected_k, 3, 224, 224) if self.bag_mode else (3, 224, 224)
+                return torch.zeros(shape, dtype=torch.uint8), torch.tensor(label, dtype=torch.long)
+            if self.bag_mode:
+                return bag_t, torch.tensor(label, dtype=torch.long)
+            mid_idx = np.random.randint(0, bag_t.shape[0]) if self.is_train else (bag_t.shape[0] // 2)
+            return bag_t[mid_idx], torch.tensor(label, dtype=torch.long)
+
         bag_u8 = self._load_bag_uint8(sub_id)
         if bag_u8 is None:
-            shape = (len(SLICE_FRACS), 3, 224, 224) if self.bag_mode else (3, 224, 224)
+            shape = (expected_k, 3, 224, 224) if self.bag_mode else (3, 224, 224)
             return torch.zeros(shape, dtype=torch.float32), torch.tensor(label, dtype=torch.long)
 
         if self.bag_mode:
@@ -376,6 +433,12 @@ class MRISliceDataset(Dataset):
     def get_volume_triplets(self, idx):
         sub_id = self.subject_ids[idx]
         label = self.labels[sub_id]
+        if self.raw_uint8:
+            bag_t = self._get_bag_chw_uint8(sub_id)
+            if bag_t is None:
+                return torch.zeros((1, 3, 224, 224), dtype=torch.uint8), torch.tensor(label, dtype=torch.long)
+            return bag_t, torch.tensor(label, dtype=torch.long)
+
         bag_u8 = self._load_bag_uint8(sub_id)
         if bag_u8 is None:
             return torch.zeros((1, 3, 224, 224), dtype=torch.float32), torch.tensor(label, dtype=torch.long)

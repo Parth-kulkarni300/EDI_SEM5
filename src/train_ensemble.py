@@ -9,6 +9,7 @@ unified NeuroLensEnsemble checkpoint (`best_ensemble.pth`).
 
 import os
 import sys
+import shutil
 import argparse
 from pathlib import Path
 
@@ -33,7 +34,7 @@ from sklearn.metrics import (
     roc_curve,
 )
 
-from src.dataset import MRISliceDataset, find_nifti_processed_dir
+from src.dataset import find_nifti_processed_dir, preload_slice_cache
 from src.model import NeuroLensBackbone, NeuroLensEnsemble
 from src.train import (
     calculate_specificity,
@@ -238,7 +239,9 @@ def train_ensemble(
 
     labels_dict = dict(zip(valid_ids, valid_labels))
     print(f"Ensemble Training on {device} | Subjects={len(valid_ids)} (PD={sum(valid_labels)}, HC={len(valid_labels)-sum(valid_labels)}) | Models={list(models_list)}")
-    _ = MRISliceDataset(valid_ids, labels_dict, data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, view_mode=view_mode)
+    if device.type == "cpu":
+        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU for ~20-50x faster training.")
+    memory_cache = preload_slice_cache(valid_ids, resolved_data_dir, resolved_cache_dir, view_mode=view_mode)
 
     skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)
     splits_list = list(skf.split(valid_ids, valid_labels))
@@ -275,13 +278,13 @@ def train_ensemble(
                     backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay,
                     ft_warmup_epochs=ft_warmup_epochs, pd_loss_weight=pd_loss_weight,
                     focal_gamma=focal_gamma, use_view_attention=use_view_attention,
-                    llrd_mid_mult=llrd_mid_mult,
+                    llrd_mid_mult=llrd_mid_mult, memory_cache=memory_cache,
                 )
                 all_probs.append(f_probs)
                 all_targets.append(f_targets)
                 if f_auc >= best_fold_auc:
                     best_fold_auc = f_auc
-                    torch.save(torch.load(fold_ckpt, map_location="cpu"), best_arch_ckpt)
+                    shutil.copy2(fold_ckpt, best_arch_ckpt)
 
             oof_probs = np.concatenate(all_probs)
             oof_targets = np.concatenate(all_targets)

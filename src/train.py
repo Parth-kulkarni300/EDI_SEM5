@@ -1,6 +1,8 @@
 import os
 import sys
 import math
+import time
+import tempfile
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
@@ -27,7 +29,7 @@ from sklearn.metrics import (
 
 from src.dataset import (
     MRISliceDataset, create_patient_level_splits,
-    find_manifest_csv, find_nifti_processed_dir
+    find_manifest_csv, find_nifti_processed_dir, preload_slice_cache
 )
 from src.model import NeuroLensBackbone, build_model
 
@@ -359,40 +361,127 @@ def balance_subjects_by_depth(valid_ids, valid_labels, valid_depths, balance_rat
     return bal_ids, bal_labels
 
 
-def eval_dataset_probs(model, ds, device, criterion=None, use_tta=True):
-    """Evaluate a dataset at the patient/volume level (supports both ViewAttention 5D & mean-logit 4D)."""
+_IMAGENET_STATS_CACHE = {}
+
+
+def _get_imagenet_stats(device):
+    key = str(device)
+    if key not in _IMAGENET_STATS_CACHE:
+        mean = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=torch.float32).view(1, 3, 1, 1)
+        _IMAGENET_STATS_CACHE[key] = (mean, std)
+    return _IMAGENET_STATS_CACHE[key]
+
+
+def prepare_batch_tensors(x_batch, device, is_train=False):
+    """
+    Transfer uint8 [B, K, 3, H, W] (or [B, 3, H, W]) to device and run
+    vectorized GPU augmentation + ImageNet normalization instead of slow per-slice PIL ops.
+    """
+    is_already_float = (x_batch.dtype != torch.uint8)
+    x = x_batch.to(device, non_blocking=True)
+    if is_already_float:
+        return x
+
+    orig_shape = x.shape
+    if x.ndim == 5:
+        bsz, k_views, c, h, w = orig_shape
+        x = x.view(bsz * k_views, c, h, w)
+
+    x = x.float().div_(255.0)
+    n = x.shape[0]
+
+    if is_train and n > 0:
+        # Random horizontal flip (p=0.5 per slice)
+        flip_mask = torch.rand(n, 1, 1, 1, device=device) < 0.5
+        if torch.any(flip_mask):
+            x = torch.where(flip_mask, torch.flip(x, dims=[-1]), x)
+
+        # Random rotation [-7, +7] degrees via single batched affine grid
+        angles = (torch.rand(n, device=device) * 14.0 - 7.0) * (math.pi / 180.0)
+        cos_a = torch.cos(angles)
+        sin_a = torch.sin(angles)
+        zeros = torch.zeros_like(angles)
+        theta = torch.stack([
+            torch.stack([cos_a, -sin_a, zeros], dim=-1),
+            torch.stack([sin_a, cos_a, zeros], dim=-1),
+        ], dim=1)
+        grid = F.affine_grid(theta, x.shape, align_corners=False)
+        x = F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+
+        # Random brightness & contrast jitter (±0.08)
+        bright = 1.0 + (torch.rand(n, 1, 1, 1, device=device) * 0.16 - 0.08)
+        x = (x * bright).clamp_(0.0, 1.0)
+        contrast = 1.0 + (torch.rand(n, 1, 1, 1, device=device) * 0.16 - 0.08)
+        slice_mean = x.mean(dim=(-3, -2, -1), keepdim=True)
+        x = (x * contrast + (1.0 - contrast) * slice_mean).clamp_(0.0, 1.0)
+
+    mean, std = _get_imagenet_stats(device)
+    x = (x - mean) / std
+
+    if len(orig_shape) == 5:
+        x = x.view(orig_shape)
+    return x
+
+
+def eval_dataset_probs(model, ds, device, criterion=None, use_tta=True, batch_size=16):
+    """Evaluate a dataset at the patient/volume level in batches (supports ViewAttention 5D & mean-logit 4D)."""
     model.eval()
     probs_list, targets_list = [], []
     loss_sum = 0.0
     autocast_ctx, _ = get_amp_tools(device)
     uses_bag = getattr(model, "use_view_attention", False)
 
-    with torch.no_grad():
-        for i in range(len(ds)):
-            vol_t, y_t = ds.get_volume_triplets(i)
-            vol_t = vol_t.to(device)
-            with autocast_ctx():
-                if uses_bag:
-                    bag_in = vol_t.unsqueeze(0)  # [1, K, 3, 224, 224]
-                    outputs = model(bag_in)      # [1, 2]
-                    if use_tta:
-                        outputs_flip = model(torch.flip(bag_in, dims=[-1]))
-                        outputs = 0.5 * (outputs + outputs_flip)
-                    if criterion is not None:
-                        loss_sum += criterion(outputs, y_t.unsqueeze(0).to(device)).item()
-                    probs = torch.softmax(outputs.float(), dim=1).squeeze(0)
-                else:
-                    outputs = model(vol_t)
-                    if use_tta:
-                        outputs_flip = model(torch.flip(vol_t, dims=[-1]))
-                        outputs = 0.5 * (outputs + outputs_flip)
-                    if criterion is not None:
-                        mean_logits = outputs.mean(dim=0, keepdim=True)
-                        loss_sum += criterion(mean_logits, y_t.unsqueeze(0).to(device)).item()
-                    probs = torch.softmax(outputs.float(), dim=1).mean(dim=0)
+    if getattr(ds, "bag_mode", False):
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=(device.type == "cuda"))
+        with torch.no_grad():
+            for x_bag_raw, y_b in loader:
+                x_bag = prepare_batch_tensors(x_bag_raw, device, is_train=False)
+                y_dev = y_b.to(device, non_blocking=True)
+                bsz, k_views, c, h, w = x_bag.shape
+                with autocast_ctx():
+                    if uses_bag:
+                        outputs = model(x_bag)  # [B, 2]
+                        if use_tta:
+                            outputs = 0.5 * (outputs + model(torch.flip(x_bag, dims=[-1])))
+                        if criterion is not None:
+                            loss_sum += criterion(outputs, y_dev).item() * bsz
+                        probs = torch.softmax(outputs.float(), dim=1)[:, 1]
+                    else:
+                        x_flat = x_bag.view(bsz * k_views, c, h, w)
+                        outputs = model(x_flat)
+                        if use_tta:
+                            outputs = 0.5 * (outputs + model(torch.flip(x_flat, dims=[-1])))
+                        outputs = outputs.view(bsz, k_views, 2)
+                        if criterion is not None:
+                            loss_sum += criterion(outputs.mean(dim=1), y_dev).item() * bsz
+                        probs = torch.softmax(outputs.float(), dim=2).mean(dim=1)[:, 1]
 
-            probs_list.append(probs[1].item())
-            targets_list.append(y_t.item())
+                probs_list.extend(probs.cpu().tolist())
+                targets_list.extend(y_b.tolist())
+    else:
+        with torch.no_grad():
+            for i in range(len(ds)):
+                vol_raw, y_t = ds.get_volume_triplets(i)
+                vol_t = prepare_batch_tensors(vol_raw, device, is_train=False)
+                with autocast_ctx():
+                    if uses_bag:
+                        bag_in = vol_t.unsqueeze(0)
+                        outputs = model(bag_in)
+                        if use_tta:
+                            outputs = 0.5 * (outputs + model(torch.flip(bag_in, dims=[-1])))
+                        if criterion is not None:
+                            loss_sum += criterion(outputs, y_t.unsqueeze(0).to(device)).item()
+                        probs = torch.softmax(outputs.float(), dim=1).squeeze(0)
+                    else:
+                        outputs = model(vol_t)
+                        if use_tta:
+                            outputs = 0.5 * (outputs + model(torch.flip(vol_t, dims=[-1])))
+                        if criterion is not None:
+                            loss_sum += criterion(outputs.mean(dim=0, keepdim=True), y_t.unsqueeze(0).to(device)).item()
+                        probs = torch.softmax(outputs.float(), dim=1).mean(dim=0)
+                probs_list.append(probs[1].item())
+                targets_list.append(y_t.item())
 
     avg_loss = loss_sum / max(1, len(ds))
     return np.array(probs_list), np.array(targets_list), avg_loss
@@ -423,16 +512,37 @@ def train_single_fold(
     arch="convnext_tiny", fold_label="Fold 1", unfreeze_blocks="stage4", drop_path_rate=0.2,
     backbone_lr=2e-5, head_lr=1e-4, weight_decay=5e-2,
     ft_warmup_epochs=0, pd_loss_weight=1.15, focal_gamma=0.0,
-    use_view_attention=False, llrd_mid_mult=0.25,
+    use_view_attention=False, llrd_mid_mult=0.25, memory_cache=None,
 ):
-    train_ds = MRISliceDataset(train_ids, labels_dict, data_dir=data_dir, cache_dir=cache_dir, is_train=True, bag_mode=True, view_mode=view_mode)
-    val_ds   = MRISliceDataset(val_ids,   labels_dict, data_dir=data_dir, cache_dir=cache_dir, is_train=False, bag_mode=True, view_mode=view_mode)
+    fold_t0 = time.time()
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+
+    train_ds = MRISliceDataset(
+        train_ids, labels_dict, data_dir=data_dir, cache_dir=cache_dir,
+        is_train=True, bag_mode=True, view_mode=view_mode,
+        memory_cache=memory_cache, raw_uint8=True,
+    )
+    val_ds = MRISliceDataset(
+        val_ids, labels_dict, data_dir=data_dir, cache_dir=cache_dir,
+        is_train=False, bag_mode=True, view_mode=view_mode,
+        memory_cache=memory_cache, raw_uint8=True,
+    )
 
     sample_labels = [train_ds.get_sample_label(i) for i in range(len(train_ds))]
     class_counts  = np.bincount(sample_labels)
     sample_weights = torch.DoubleTensor([1.0 / class_counts[lbl] for lbl in sample_labels])
     sampler = WeightedRandomSampler(weights=sample_weights, num_samples=len(sample_weights), replacement=True)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler, num_workers=num_workers, pin_memory=(device.type == "cuda"))
+    # When slice bags are preloaded in RAM, num_workers=0 eliminates process-spawn & pickling overhead
+    loader_workers = 0 if memory_cache is not None else num_workers
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        sampler=sampler,
+        num_workers=loader_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(loader_workers > 0),
+    )
 
     model = build_model(
         num_classes=2,
@@ -463,11 +573,13 @@ def train_single_fold(
     history = {"train_loss": [], "train_bal_acc": [], "val_loss": [], "val_bal_acc": [], "unfreeze_epoch": None}
     best_val_metric = -1.0
     best_val_auc = 0.0
+    best_state_cpu = None
     no_improve_count = 0
     unfreeze_done = False
 
     print(f"\n[{fold_label}] {arch} (attn={uses_bag}) | Train={len(train_ds)} | Val={len(val_ds)} | Phase 1 warmup={warmup_epochs}ep")
     for epoch in range(1, epochs + 1):
+        ep_t0 = time.time()
         if epoch == warmup_epochs + 1 and not unfreeze_done:
             print(
                 f"  >>> Epoch {epoch}: Phase 2 — Fine-tuning {arch} ({unfreeze_blocks}, llrd={llrd_mid_mult}x) "
@@ -492,21 +604,22 @@ def train_single_fold(
         running_loss = 0.0
         all_preds, all_targets = [], []
 
-        for x_bag, y_b in train_loader:
-            x_bag, y_b = x_bag.to(device), y_b.to(device)
+        for x_bag_raw, y_b in train_loader:
+            x_bag = prepare_batch_tensors(x_bag_raw, device, is_train=True)
+            y_b_dev = y_b.to(device, non_blocking=True)
             bsz, k_slices = x_bag.shape[0], x_bag.shape[1]
 
             if mixup_alpha > 0.0 and bsz > 1:
                 lam = float(np.random.beta(mixup_alpha, mixup_alpha))
                 perm = torch.randperm(bsz, device=device)
                 x_mixed = lam * x_bag + (1.0 - lam) * x_bag[perm]
-                y_a, y_b_perm = y_b, y_b[perm]
+                y_a, y_b_perm = y_b_dev, y_b_dev[perm]
             else:
                 lam = 1.0
                 x_mixed = x_bag
-                y_a, y_b_perm = y_b, y_b
+                y_a, y_b_perm = y_b_dev, y_b_dev
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             with autocast_ctx():
                 if uses_bag:
                     bag_logits = model(x_mixed)
@@ -528,7 +641,7 @@ def train_single_fold(
 
             running_loss += loss.item() * bsz
             all_preds.extend(torch.argmax(bag_logits.detach(), dim=1).cpu().numpy())
-            all_targets.extend(y_b.cpu().numpy())
+            all_targets.extend(y_b.numpy())
 
         scheduler.step()
         epoch_train_loss = running_loss / len(train_ds)
@@ -548,7 +661,7 @@ def train_single_fold(
 
         phase_tag = "FT" if unfreeze_done else "WU"
         print(
-            f"  [{phase_tag}] Ep {epoch:02d}/{epochs:02d} | "
+            f"  [{phase_tag}] Ep {epoch:02d}/{epochs:02d} ({time.time() - ep_t0:4.1f}s) | "
             f"TrLoss {epoch_train_loss:.3f} Bal {epoch_train_bal_acc:4.1f}% | "
             f"ValLoss {epoch_val_loss:.3f} Bal {epoch_val_bal_acc:4.1f}% | "
             f"AUC {val_auc:.3f} Rec {val_rec:.2f} Spec {val_spec:.2f}"
@@ -558,7 +671,8 @@ def train_single_fold(
         if val_metric >= best_val_metric:
             best_val_metric = val_metric
             best_val_auc = val_auc
-            torch.save(model.state_dict(), ckpt_path)
+            # Keep best weights in CPU RAM so Drive/disk isn't written mid-fold
+            best_state_cpu = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             no_improve_count = 0
         else:
             no_improve_count += 1
@@ -566,8 +680,14 @@ def train_single_fold(
                 print(f"  >>> Early stopping at epoch {epoch}")
                 break
 
-    model.load_state_dict(torch.load(ckpt_path, map_location=device))
+    if best_state_cpu is not None:
+        torch.save(best_state_cpu, ckpt_path)
+        model.load_state_dict({k: v.to(device) for k, v in best_state_cpu.items()})
+    else:
+        torch.save(model.state_dict(), ckpt_path)
+
     oof_probs, oof_targets, _ = eval_dataset_probs(model, val_ds, device, use_tta=True)
+    print(f"  >>> Fold finished in {time.time() - fold_t0:.1f}s | Best Val AUC={best_val_auc:.4f}")
     return oof_probs, oof_targets, best_val_auc, history
 
 
@@ -633,6 +753,8 @@ def train_and_evaluate(
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nUsing device: {device} | Arch: {arch} | View: {view_mode} | min_depth={min_depth} | CV folds={cv_folds}")
+    if device.type == "cpu":
+        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU for ~20-50x faster training.")
     print(
         f"Config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | ft_warmup={ft_warmup_epochs} | "
         f"early_stop={early_stop} | blocks={unfreeze_blocks} | llrd_mid={llrd_mid_mult}x | "
@@ -668,7 +790,7 @@ def train_and_evaluate(
             )
 
         labels_dict = dict(zip(valid_ids, valid_labels))
-        _ = MRISliceDataset(valid_ids, labels_dict, data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, view_mode=view_mode)
+        memory_cache = preload_slice_cache(valid_ids, resolved_data_dir, resolved_cache_dir, view_mode=view_mode)
 
         skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)
         all_oof_probs, all_oof_targets = [], []
@@ -678,6 +800,7 @@ def train_and_evaluate(
         fold_models_dir = out_root / "fold_models"
         if save_fold_checkpoints:
             fold_models_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.gettempdir())
 
         for fold_idx, (tr_idx, va_idx) in enumerate(skf.split(valid_ids, valid_labels), 1):
             tr_ids = [valid_ids[i] for i in tr_idx]
@@ -685,7 +808,7 @@ def train_and_evaluate(
             fold_ckpt = (
                 fold_models_dir / f"{arch}_fold{fold_idx}.pth"
                 if save_fold_checkpoints
-                else out_root / f"_tmp_fold{fold_idx}_{arch}.pth"
+                else tmp_dir / f"_tmp_fold{fold_idx}_{arch}.pth"
             )
             f_probs, f_targets, f_auc, f_hist = train_single_fold(
                 tr_ids, va_ids, labels_dict, resolved_data_dir, resolved_cache_dir,
@@ -696,7 +819,7 @@ def train_and_evaluate(
                 backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay,
                 ft_warmup_epochs=ft_warmup_epochs, pd_loss_weight=pd_loss_weight,
                 focal_gamma=focal_gamma, use_view_attention=use_view_attention,
-                llrd_mid_mult=llrd_mid_mult,
+                llrd_mid_mult=llrd_mid_mult, memory_cache=memory_cache,
             )
             all_oof_probs.append(f_probs)
             all_oof_targets.append(f_targets)
@@ -720,6 +843,7 @@ def train_and_evaluate(
     else:
         splits = create_patient_level_splits(data_dir=resolved_data_dir, out_json=SPLITS_JSON, min_depth=min_depth, seed=seed)
         train_ids, val_ids, test_ids = splits["train"], splits["val"], splits["test"]
+        memory_cache = preload_slice_cache(train_ids + val_ids + test_ids, resolved_data_dir, resolved_cache_dir, view_mode=view_mode)
         val_probs, val_targets, _, history = train_single_fold(
             train_ids, val_ids, splits["labels"], resolved_data_dir, resolved_cache_dir,
             device, epochs, batch_size, warmup_epochs, early_stop,
@@ -729,7 +853,7 @@ def train_and_evaluate(
             backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay,
             ft_warmup_epochs=ft_warmup_epochs, pd_loss_weight=pd_loss_weight,
             focal_gamma=focal_gamma, use_view_attention=use_view_attention,
-            llrd_mid_mult=llrd_mid_mult,
+            llrd_mid_mult=llrd_mid_mult, memory_cache=memory_cache,
         )
         best_thresh, best_score = calibrate_threshold(val_probs, val_targets, symmetric=symmetric_thresh)
         model = build_model(
@@ -737,7 +861,7 @@ def train_and_evaluate(
             dropout_rate=0.5, drop_path_rate=drop_path_rate, use_view_attention=use_view_attention,
         )
         model.load_state_dict(torch.load(best_model_path, map_location=device))
-        test_ds = MRISliceDataset(test_ids, splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, bag_mode=True, view_mode=view_mode)
+        test_ds = MRISliceDataset(test_ids, splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, bag_mode=True, view_mode=view_mode, memory_cache=memory_cache, raw_uint8=True)
         eval_probs, eval_targets, _ = eval_dataset_probs(model, test_ds, device, use_tta=True)
         eval_title = f"NEUROLENS AI ({arch.upper()}) — TEST EVALUATION ({len(eval_targets)} SUBJECTS)"
 
