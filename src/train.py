@@ -1,5 +1,6 @@
 import os
 import sys
+import math
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,6 +16,7 @@ import matplotlib.pyplot as plt
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from sklearn.model_selection import StratifiedKFold
@@ -58,6 +60,42 @@ def get_amp_tools(device):
     return torch.cuda.amp.autocast, torch.cuda.amp.GradScaler()
 
 
+class FocalCrossEntropyLoss(nn.Module):
+    """Cross-entropy with optional focal modulation and label smoothing."""
+
+    def __init__(self, weight=None, label_smoothing=0.05, gamma=1.5):
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.label_smoothing = label_smoothing
+        self.gamma = gamma
+
+    def forward(self, logits, targets):
+        ce_loss = F.cross_entropy(
+            logits,
+            targets,
+            weight=self.weight,
+            reduction="none",
+            label_smoothing=self.label_smoothing,
+        )
+        if self.gamma > 0.0:
+            probs = torch.softmax(logits, dim=1)
+            pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(1e-6, 1.0)
+            focal_factor = (1.0 - pt) ** self.gamma
+            ce_loss = focal_factor * ce_loss
+        return ce_loss.mean()
+
+
+def build_criterion(device, pd_loss_weight=1.15, label_smoothing=0.05, focal_gamma=0.0):
+    loss_weights = torch.tensor([1.0, pd_loss_weight], dtype=torch.float32, device=device)
+    if focal_gamma > 0.0:
+        return FocalCrossEntropyLoss(
+            weight=loss_weights,
+            label_smoothing=label_smoothing,
+            gamma=focal_gamma,
+        )
+    return nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=label_smoothing)
+
+
 def calculate_specificity(y_true, y_pred):
     cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
     tn, fp, _, _ = cm.ravel()
@@ -84,7 +122,7 @@ def plot_training_curves(history, plots_dir=PLOTS_DIR):
     axes[0].plot(epochs, history["val_loss"], color="#8b5cf6", lw=2.5, marker="s", ls="--", label="Val Loss")
     axes[0].set_title("① Training vs Validation Loss (ConvNeXt-Tiny)", color="#f8fafc", fontsize=12, fontweight="bold")
     axes[0].set_xlabel("Epoch", color="#94a3b8")
-    axes[0].set_ylabel("Cross-Entropy Loss", color="#94a3b8")
+    axes[0].set_ylabel("Loss", color="#94a3b8")
     axes[0].tick_params(colors="#94a3b8")
     axes[0].grid(True, color="#1e293b", ls=":")
     axes[0].legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#f8fafc")
@@ -171,21 +209,88 @@ def make_optimizer(model, backbone_lr, head_lr, weight_decay=5e-2):
     return optim.AdamW(param_groups)
 
 
-def configure_trainable_layers(model, phase, unfreeze_stage3=False):
+def make_phase2_scheduler(optimizer, total_ft_epochs, ft_warmup_epochs=0, eta_min_ratio=0.01):
+    """Cosine decay with optional linear warmup at Phase 2 start to avoid unfreezing shock."""
+    total_ft_epochs = max(1, total_ft_epochs)
+    if ft_warmup_epochs <= 0:
+        return optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_ft_epochs, eta_min=1e-7)
+
+    warmup_steps = min(ft_warmup_epochs, total_ft_epochs)
+
+    def lr_lambda(step_idx):
+        # step_idx starts at 0 before first scheduler.step(), then 1..total_ft_epochs
+        if step_idx < warmup_steps:
+            return 0.1 + 0.9 * (step_idx + 1) / warmup_steps
+        progress = (step_idx - warmup_steps) / max(1, total_ft_epochs - warmup_steps)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return eta_min_ratio + (1.0 - eta_min_ratio) * cosine
+
+    return optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
+def configure_trainable_layers(model, phase, unfreeze_blocks="stage4"):
     """
     ConvNeXt-Tiny uses LayerNorm (no BatchNorm stats drift).
     Phase 1: train classifier head (LayerNorm2d + Linear) only.
-    Phase 2: unfreeze Stage 4 (features.6 + features.7) + classifier (and optionally Stage 3).
+    Phase 2: unfreeze selected top blocks + classifier.
     """
     if phase == 1:
         for name, param in model.backbone.named_parameters():
             param.requires_grad = name.startswith("classifier")
-    else:
-        unfreeze_prefixes = ["features.6", "features.7", "classifier"]
-        if unfreeze_stage3:
-            unfreeze_prefixes.extend(["features.4", "features.5"])
-        for name, param in model.backbone.named_parameters():
-            param.requires_grad = any(name.startswith(p) for p in unfreeze_prefixes)
+        return
+
+    block_map = {
+        "last1": ["features.7.2", "classifier"],
+        "last2": ["features.7.1", "features.7.2", "classifier"],
+        "stage4": ["features.6", "features.7", "classifier"],
+        "stage3_4": ["features.4", "features.5", "features.6", "features.7", "classifier"],
+    }
+    if unfreeze_blocks not in block_map:
+        raise ValueError(f"Unsupported unfreeze_blocks '{unfreeze_blocks}'. Choose from {list(block_map)}.")
+
+    unfreeze_prefixes = block_map[unfreeze_blocks]
+    for name, param in model.backbone.named_parameters():
+        param.requires_grad = any(name.startswith(p) for p in unfreeze_prefixes)
+
+
+def balance_subjects_by_depth(valid_ids, valid_labels, valid_depths, balance_ratio, seed=42):
+    """
+    Keep ALL valid Healthy Control (HC=0) subjects and sample PD (1) subjects
+    stratified across scan-depth bins so PD and HC match depth distribution without bias.
+    """
+    rng = np.random.RandomState(seed)
+    hc_indices = [i for i, lbl in enumerate(valid_labels) if lbl == 0]
+    pd_indices = [i for i, lbl in enumerate(valid_labels) if lbl == 1]
+
+    target_pd = min(len(pd_indices), max(1, int(round(len(hc_indices) * balance_ratio))))
+    if target_pd == len(pd_indices):
+        return valid_ids, valid_labels
+
+    bins = [0, 20, 40, 80, 120, 100000]
+    hc_bins = np.digitize([valid_depths[i] for i in hc_indices], bins)
+    pd_bins = np.digitize([valid_depths[i] for i in pd_indices], bins)
+
+    selected_pd = []
+    remaining_pd = []
+    for b in sorted(set(hc_bins) | set(pd_bins)):
+        pd_in_bin = [idx for idx, pb in zip(pd_indices, pd_bins) if pb == b]
+        rng.shuffle(pd_in_bin)
+        hc_count_bin = int(np.sum(hc_bins == b))
+        quota = min(len(pd_in_bin), int(round(hc_count_bin * balance_ratio)))
+        selected_pd.extend(pd_in_bin[:quota])
+        remaining_pd.extend(pd_in_bin[quota:])
+
+    if len(selected_pd) < target_pd:
+        rng.shuffle(remaining_pd)
+        selected_pd.extend(remaining_pd[:target_pd - len(selected_pd)])
+    elif len(selected_pd) > target_pd:
+        rng.shuffle(selected_pd)
+        selected_pd = selected_pd[:target_pd]
+
+    keep_indices = sorted(hc_indices + selected_pd)
+    bal_ids = [valid_ids[i] for i in keep_indices]
+    bal_labels = [valid_labels[i] for i in keep_indices]
+    return bal_ids, bal_labels
 
 
 def eval_dataset_probs(model, ds, device, criterion=None, use_tta=True):
@@ -215,15 +320,18 @@ def eval_dataset_probs(model, ds, device, criterion=None, use_tta=True):
     return np.array(probs_list), np.array(targets_list), avg_loss
 
 
-def calibrate_threshold(probs, targets):
-    """Pick threshold maximising Balanced Accuracy + PD Recall without degenerate collapse."""
+def calibrate_threshold(probs, targets, symmetric=False):
+    """Pick threshold maximising Balanced Accuracy and worst-class floor without collapse."""
     best_thresh, best_score = 0.50, -1.0
     for th in np.linspace(0.30, 0.75, 46):
         preds = (probs >= th).astype(int)
         rec = recall_score(targets, preds, zero_division=0)
         spec = calculate_specificity(targets, preds)
         bal = balanced_accuracy_score(targets, preds)
-        score = bal + 0.15 * rec + 0.20 * min(rec, spec)
+        if symmetric:
+            score = bal + 0.25 * min(rec, spec)
+        else:
+            score = bal + 0.15 * rec + 0.20 * min(rec, spec)
         if score > best_score:
             best_score = score
             best_thresh = float(th)
@@ -234,7 +342,9 @@ def train_single_fold(
     train_ids, val_ids, labels_dict, data_dir, cache_dir,
     device, epochs, batch_size, warmup_epochs, early_stop,
     num_workers, mixup_alpha, view_mode, ckpt_path,
-    fold_label="Fold 1", unfreeze_stage3=False, drop_path_rate=0.2,
+    fold_label="Fold 1", unfreeze_blocks="stage4", drop_path_rate=0.2,
+    backbone_lr=2e-5, head_lr=1e-4, weight_decay=5e-2,
+    ft_warmup_epochs=0, pd_loss_weight=1.15, focal_gamma=0.0,
 ):
     train_ds = MRISliceDataset(train_ids, labels_dict, data_dir=data_dir, cache_dir=cache_dir, is_train=True, bag_mode=True, view_mode=view_mode)
     val_ds   = MRISliceDataset(val_ids,   labels_dict, data_dir=data_dir, cache_dir=cache_dir, is_train=False, bag_mode=True, view_mode=view_mode)
@@ -255,10 +365,14 @@ def train_single_fold(
     )
     configure_trainable_layers(model, phase=1)
 
-    loss_weights = torch.tensor([1.0, 1.15], dtype=torch.float32, device=device)
-    criterion = nn.CrossEntropyLoss(weight=loss_weights, label_smoothing=0.05)
+    criterion = build_criterion(
+        device=device,
+        pd_loss_weight=pd_loss_weight,
+        label_smoothing=0.05,
+        focal_gamma=focal_gamma,
+    )
 
-    optimizer = make_optimizer(model, backbone_lr=0.0, head_lr=5e-4)
+    optimizer = make_optimizer(model, backbone_lr=0.0, head_lr=5e-4, weight_decay=weight_decay)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=1e-6)
     autocast_ctx, scaler = get_amp_tools(device)
 
@@ -271,11 +385,17 @@ def train_single_fold(
     print(f"\n[{fold_label}] ConvNeXt-Tiny | Train={len(train_ds)} | Val={len(val_ds)} | Phase 1 warmup={warmup_epochs}ep")
     for epoch in range(1, epochs + 1):
         if epoch == warmup_epochs + 1 and not unfreeze_done:
-            stage_desc = "Stages 3-4" if unfreeze_stage3 else "Stage 4"
-            print(f"  >>> Epoch {epoch}: Phase 2 — Fine-tuning ConvNeXt-Tiny {stage_desc} + Head (backbone_lr=2e-5, head_lr=1e-4)")
-            configure_trainable_layers(model, phase=2, unfreeze_stage3=unfreeze_stage3)
-            optimizer = make_optimizer(model, backbone_lr=2e-5, head_lr=1e-4)
-            scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs - warmup_epochs), eta_min=1e-7)
+            print(
+                f"  >>> Epoch {epoch}: Phase 2 — Fine-tuning ConvNeXt-Tiny ({unfreeze_blocks}) "
+                f"(backbone_lr={backbone_lr:.1e}, head_lr={head_lr:.1e}, ft_warmup={ft_warmup_epochs}ep)"
+            )
+            configure_trainable_layers(model, phase=2, unfreeze_blocks=unfreeze_blocks)
+            optimizer = make_optimizer(model, backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay)
+            scheduler = make_phase2_scheduler(
+                optimizer,
+                total_ft_epochs=max(1, epochs - warmup_epochs),
+                ft_warmup_epochs=ft_warmup_epochs,
+            )
             unfreeze_done = True
             history["unfreeze_epoch"] = epoch
             no_improve_count = 0
@@ -361,32 +481,49 @@ def train_single_fold(
 
 
 def train_and_evaluate(
-    epochs          = 22,
-    batch_size      = 8,
-    seed            = 42,
-    early_stop      = 6,
-    warmup_epochs   = 8,
-    data_dir        = None,
-    cache_dir       = None,
-    output_dir      = None,
-    num_workers     = 2,
-    rebuild_splits  = False,
-    arch            = "convnext_tiny",
-    mixup_alpha     = 0.0,
-    min_depth       = 80,
-    view_mode       = "ortho",
-    cv_folds        = 5,
-    unfreeze_stage3 = False,
-    drop_path_rate  = 0.2,
+    epochs                = 22,
+    batch_size            = 8,
+    seed                  = 42,
+    early_stop            = 6,
+    warmup_epochs         = 8,
+    data_dir              = None,
+    cache_dir             = None,
+    output_dir            = None,
+    num_workers           = 2,
+    rebuild_splits        = False,
+    arch                  = "convnext_tiny",
+    mixup_alpha           = 0.0,
+    min_depth             = 80,
+    view_mode             = "ortho",
+    cv_folds              = 5,
+    unfreeze_stage3       = False,
+    unfreeze_blocks       = "stage4",
+    drop_path_rate        = 0.2,
+    balance_ratio         = None,
+    backbone_lr           = 2e-5,
+    head_lr               = 1e-4,
+    weight_decay          = 5e-2,
+    ft_warmup_epochs      = 0,
+    pd_loss_weight        = 1.15,
+    focal_gamma           = 0.0,
+    symmetric_thresh      = False,
+    save_fold_checkpoints = False,
 ):
     if arch != "convnext_tiny":
         raise ValueError(f"Unsupported architecture '{arch}'. Only 'convnext_tiny' is enabled.")
+    if unfreeze_stage3:
+        unfreeze_blocks = "stage3_4"
 
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nUsing device: {device} | Arch: convnext_tiny | View: {view_mode} | min_depth={min_depth} | CV folds={cv_folds}")
-    print(f"Config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | early_stop={early_stop} | mixup={mixup_alpha} | drop_path={drop_path_rate}")
+    print(
+        f"Config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | ft_warmup={ft_warmup_epochs} | "
+        f"early_stop={early_stop} | blocks={unfreeze_blocks} | backbone_lr={backbone_lr:.1e} | head_lr={head_lr:.1e} | "
+        f"wd={weight_decay} | mixup={mixup_alpha} | drop_path={drop_path_rate} | "
+        f"pd_weight={pd_loss_weight} | focal_gamma={focal_gamma} | balance_ratio={balance_ratio}"
+    )
 
     out_root = Path(output_dir) if output_dir else (BASE_DIR / "data")
     plots_dir = out_root / "plots"
@@ -404,7 +541,7 @@ def train_and_evaluate(
         manifest = pd.read_csv(find_manifest_csv())
         diag_map = {str(r["subject_id"]): (1 if "Parkinson" in str(r["diagnosis"]) else 0) for _, r in manifest.iterrows()}
         reader = sitk.ImageFileReader()
-        valid_ids, valid_labels = [], []
+        valid_ids, valid_labels, valid_depths = [], [], []
         for p in sorted(resolved_data_dir.glob("*_prep.nii.gz")):
             sub = p.name.replace("_prep.nii.gz", "")
             if sub not in diag_map:
@@ -412,37 +549,60 @@ def train_and_evaluate(
             try:
                 reader.SetFileName(str(p))
                 reader.ReadImageInformation()
-                if min(reader.GetSize()) >= min_depth:
+                d_min = min(reader.GetSize())
+                if d_min >= min_depth:
                     valid_ids.append(sub)
                     valid_labels.append(diag_map[sub])
+                    valid_depths.append(d_min)
             except Exception:
                 continue
 
         if len(valid_ids) < 20:
             raise FileNotFoundError(f"Only {len(valid_ids)} subjects with min_depth>={min_depth} found in '{resolved_data_dir}'.")
 
+        print(f"Found {len(valid_ids)} subjects with min_depth>={min_depth} (PD={sum(valid_labels)}, HC={len(valid_labels)-sum(valid_labels)})")
+        if balance_ratio is not None:
+            valid_ids, valid_labels = balance_subjects_by_depth(
+                valid_ids, valid_labels, valid_depths, balance_ratio=balance_ratio, seed=seed
+            )
+            print(
+                f"Depth-stratified balanced dataset (ratio={balance_ratio}): "
+                f"{len(valid_ids)} subjects (PD={sum(valid_labels)}, HC={len(valid_labels)-sum(valid_labels)})"
+            )
+
         labels_dict = dict(zip(valid_ids, valid_labels))
-        print(f"Loaded {len(valid_ids)} clean subjects (PD={sum(valid_labels)}, HC={len(valid_labels)-sum(valid_labels)})")
         _ = MRISliceDataset(valid_ids, labels_dict, data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, view_mode=view_mode)
 
         skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)
         all_oof_probs, all_oof_targets = [], []
+        fold_aucs = []
         best_fold_auc = -1.0
         best_history = None
+        fold_models_dir = out_root / "fold_models"
+        if save_fold_checkpoints:
+            fold_models_dir.mkdir(parents=True, exist_ok=True)
 
         for fold_idx, (tr_idx, va_idx) in enumerate(skf.split(valid_ids, valid_labels), 1):
             tr_ids = [valid_ids[i] for i in tr_idx]
             va_ids = [valid_ids[i] for i in va_idx]
-            fold_ckpt = out_root / f"_tmp_fold{fold_idx}_convnext_tiny.pth"
+            fold_ckpt = (
+                fold_models_dir / f"convnext_tiny_fold{fold_idx}.pth"
+                if save_fold_checkpoints
+                else out_root / f"_tmp_fold{fold_idx}_convnext_tiny.pth"
+            )
             f_probs, f_targets, f_auc, f_hist = train_single_fold(
                 tr_ids, va_ids, labels_dict, resolved_data_dir, resolved_cache_dir,
                 device, epochs, batch_size, warmup_epochs, early_stop,
                 num_workers, mixup_alpha, view_mode, fold_ckpt,
                 fold_label=f"Fold {fold_idx}/{cv_folds}",
-                unfreeze_stage3=unfreeze_stage3, drop_path_rate=drop_path_rate,
+                unfreeze_blocks=unfreeze_blocks, drop_path_rate=drop_path_rate,
+                backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay,
+                ft_warmup_epochs=ft_warmup_epochs, pd_loss_weight=pd_loss_weight,
+                focal_gamma=focal_gamma,
             )
             all_oof_probs.append(f_probs)
             all_oof_targets.append(f_targets)
+            fold_aucs.append(f_auc)
             print(f"  --> Fold {fold_idx} Best Val AUC: {f_auc:.4f}")
             if f_auc >= best_fold_auc:
                 best_fold_auc = f_auc
@@ -450,12 +610,13 @@ def train_and_evaluate(
                 torch.save(torch.load(fold_ckpt, map_location="cpu"), best_model_path)
                 if HAS_ALT_DIR and best_model_path.resolve() != ALT_MODEL.resolve():
                     torch.save(torch.load(fold_ckpt, map_location="cpu"), ALT_MODEL)
-            if fold_ckpt.exists():
+            if not save_fold_checkpoints and fold_ckpt.exists():
                 fold_ckpt.unlink()
 
+        print(f"\nFold Val AUCs: {[round(x, 4) for x in fold_aucs]} | Mean={np.mean(fold_aucs):.4f} ± {np.std(fold_aucs):.4f}")
         eval_probs = np.concatenate(all_oof_probs)
         eval_targets = np.concatenate(all_oof_targets)
-        best_thresh, best_score = calibrate_threshold(eval_probs, eval_targets)
+        best_thresh, best_score = calibrate_threshold(eval_probs, eval_targets, symmetric=symmetric_thresh)
         history = best_history
         eval_title = f"NEUROLENS AI (CONVNEXT-TINY) — {cv_folds}-FOLD OOF ({len(eval_targets)} SUBJECTS)"
     else:
@@ -466,9 +627,12 @@ def train_and_evaluate(
             device, epochs, batch_size, warmup_epochs, early_stop,
             num_workers, mixup_alpha, view_mode, best_model_path,
             fold_label="Single Split",
-            unfreeze_stage3=unfreeze_stage3, drop_path_rate=drop_path_rate,
+            unfreeze_blocks=unfreeze_blocks, drop_path_rate=drop_path_rate,
+            backbone_lr=backbone_lr, head_lr=head_lr, weight_decay=weight_decay,
+            ft_warmup_epochs=ft_warmup_epochs, pd_loss_weight=pd_loss_weight,
+            focal_gamma=focal_gamma,
         )
-        best_thresh, best_score = calibrate_threshold(val_probs, val_targets)
+        best_thresh, best_score = calibrate_threshold(val_probs, val_targets, symmetric=symmetric_thresh)
         model = build_model(num_classes=2, pretrained=False, device=device, arch="convnext_tiny", dropout_rate=0.5, drop_path_rate=drop_path_rate)
         model.load_state_dict(torch.load(best_model_path, map_location=device))
         test_ds = MRISliceDataset(test_ids, splits["labels"], data_dir=resolved_data_dir, cache_dir=resolved_cache_dir, is_train=False, bag_mode=True, view_mode=view_mode)
@@ -530,32 +694,52 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--early-stop", type=int, default=6)
     parser.add_argument("--warmup-epochs", type=int, default=8)
+    parser.add_argument("--ft-warmup-epochs", type=int, default=0, help="Linear LR warmup epochs at Phase 2 start")
     parser.add_argument("--mixup-alpha", type=float, default=0.0)
     parser.add_argument("--min-depth", type=int, default=80)
+    parser.add_argument("--balance-ratio", type=float, default=None, help="Keep all HC and sample ratio*HC PD subjects (e.g. 1.0 for 50/50)")
     parser.add_argument("--view-mode", type=str, default="ortho", choices=["ortho", "axial"])
     parser.add_argument("--cv-folds", type=int, default=5)
     parser.add_argument("--num-workers", type=int, default=2)
-    parser.add_argument("--unfreeze-stage3", action="store_true", help="Also unfreeze ConvNeXt Stage 3 during fine-tuning")
+    parser.add_argument("--unfreeze-stage3", action="store_true", help="Alias for --unfreeze-blocks stage3_4")
+    parser.add_argument("--unfreeze-blocks", type=str, default="stage4", choices=["last1", "last2", "stage4", "stage3_4"])
+    parser.add_argument("--backbone-lr", type=float, default=2e-5)
+    parser.add_argument("--head-lr", type=float, default=1e-4)
+    parser.add_argument("--weight-decay", type=float, default=5e-2)
     parser.add_argument("--drop-path-rate", type=float, default=0.2, help="Stochastic depth drop path rate")
+    parser.add_argument("--pd-loss-weight", type=float, default=1.15, help="Class weight for PD in loss (1.0 for neutral)")
+    parser.add_argument("--focal-gamma", type=float, default=0.0, help="Focal loss gamma (0.0 = standard CrossEntropy)")
+    parser.add_argument("--symmetric-thresh", action="store_true", help="Use symmetric threshold calibration without Recall bias")
+    parser.add_argument("--save-fold-checkpoints", action="store_true", help="Keep all K fold checkpoints for CV bagging")
     parser.add_argument("--rebuild-splits", action="store_true")
     args = parser.parse_args()
 
     train_and_evaluate(
-        epochs          = args.epochs,
-        batch_size      = args.batch_size,
-        seed            = args.seed,
-        early_stop      = args.early_stop,
-        warmup_epochs   = args.warmup_epochs,
-        data_dir        = args.data_dir,
-        cache_dir       = args.cache_dir,
-        output_dir      = args.output_dir,
-        num_workers     = args.num_workers,
-        rebuild_splits  = args.rebuild_splits,
-        arch            = args.arch,
-        mixup_alpha     = args.mixup_alpha,
-        min_depth       = args.min_depth,
-        view_mode       = args.view_mode,
-        cv_folds        = args.cv_folds,
-        unfreeze_stage3 = args.unfreeze_stage3,
-        drop_path_rate  = args.drop_path_rate,
+        epochs                = args.epochs,
+        batch_size            = args.batch_size,
+        seed                  = args.seed,
+        early_stop            = args.early_stop,
+        warmup_epochs         = args.warmup_epochs,
+        data_dir              = args.data_dir,
+        cache_dir             = args.cache_dir,
+        output_dir            = args.output_dir,
+        num_workers           = args.num_workers,
+        rebuild_splits        = args.rebuild_splits,
+        arch                  = args.arch,
+        mixup_alpha           = args.mixup_alpha,
+        min_depth             = args.min_depth,
+        view_mode             = args.view_mode,
+        cv_folds              = args.cv_folds,
+        unfreeze_stage3       = args.unfreeze_stage3,
+        unfreeze_blocks       = args.unfreeze_blocks,
+        drop_path_rate        = args.drop_path_rate,
+        balance_ratio         = args.balance_ratio,
+        backbone_lr           = args.backbone_lr,
+        head_lr               = args.head_lr,
+        weight_decay          = args.weight_decay,
+        ft_warmup_epochs      = args.ft_warmup_epochs,
+        pd_loss_weight        = args.pd_loss_weight,
+        focal_gamma           = args.focal_gamma,
+        symmetric_thresh      = args.symmetric_thresh,
+        save_fold_checkpoints = args.save_fold_checkpoints,
     )
