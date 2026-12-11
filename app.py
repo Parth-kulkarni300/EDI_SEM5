@@ -19,11 +19,12 @@ import torchvision.transforms as T
 from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src.model import build_model
+from src.model import NeuroLensEnsemble, build_model, load_ensemble_checkpoint
 from src.dataset import find_manifest_csv
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
+ENSEMBLE_PATH = DATA_DIR / "best_ensemble.pth"
 MODEL_PATH = DATA_DIR / "best_convnext_tiny.pth"
 METRICS_PATH = DATA_DIR / "midsem_test_metrics.csv"
 PREP_DIR = DATA_DIR / "nifti_processed"
@@ -60,13 +61,16 @@ def get_decision_threshold(default=0.50):
 
 def load_ai_model():
     global model
-    if MODEL_PATH.exists():
+    if ENSEMBLE_PATH.exists():
+        model, payload = load_ensemble_checkpoint(ENSEMBLE_PATH, device=device)
+        print(f"Loaded NeuroLens Unified Ensemble ({payload['archs']}) from {ENSEMBLE_PATH}")
+    elif MODEL_PATH.exists():
         model = build_model(num_classes=2, pretrained=False, device=device, arch="convnext_tiny")
         model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
         model.eval()
         print(f"Loaded NeuroLens ConvNeXt-Tiny model weights from {MODEL_PATH}")
     else:
-        print(f"Warning: Model file not found at {MODEL_PATH}")
+        print(f"Warning: No model file found at {ENSEMBLE_PATH} or {MODEL_PATH}")
 
 @app.on_event("startup")
 def startup_event():
@@ -173,9 +177,17 @@ def run_model_inference(prep_nifti_path, target_slice=None):
             _activations["stage4"] = out.detach()
             out.register_hook(lambda grad: _gradients.setdefault("stage4", grad.detach()))
 
-        # Register hook on ConvNeXt-Tiny's final spatial stage (features[-1])
-        target_layer = model.get_gradcam_target_layer()
-        hook_fwd = target_layer.register_forward_hook(_save_activation)
+        # Register hook on final spatial stage (ConvNeXt-Tiny or ResNet18 within ensemble/single model)
+        target_layer = None
+        if isinstance(model, NeuroLensEnsemble):
+            for cam_arch in ("convnext_tiny", "resnet18"):
+                if cam_arch in model.models:
+                    target_layer = model.models[cam_arch].get_gradcam_target_layer()
+                    break
+        else:
+            target_layer = model.get_gradcam_target_layer()
+
+        hook_fwd = target_layer.register_forward_hook(_save_activation) if target_layer is not None else None
 
         # Forward pass WITH grad (no torch.no_grad here)
         model.eval()
@@ -184,37 +196,28 @@ def run_model_inference(prep_nifti_path, target_slice=None):
         probs_t = torch.softmax(outputs, dim=1).squeeze(0)
         probs   = probs_t.detach().cpu().numpy()
 
-        # Backprop only for the predicted class to get class-discriminative gradients
-        pred_class_idx = int(np.argmax(probs))
-        model.zero_grad()
-        outputs[0, pred_class_idx].backward()
+        if hook_fwd is not None:
+            pred_class_idx = int(np.argmax(probs))
+            model.zero_grad()
+            outputs[0, pred_class_idx].backward()
+            hook_fwd.remove()
 
-        # Remove forward hook
-        hook_fwd.remove()
+            gradients   = _gradients["stage4"]
+            activations = _activations["stage4"]
+            weights     = gradients.mean(dim=[2, 3], keepdim=True)
+            cam = F.relu((weights * activations).sum(dim=1, keepdim=True))
+            cam_min, cam_max = cam.min(), cam.max()
+            if cam_max > cam_min:
+                cam = (cam - cam_min) / (cam_max - cam_min + 1e-8)
+            else:
+                cam = torch.zeros_like(cam)
 
-        # Grad-CAM: global-average-pool the gradients over the spatial dims
-        gradients   = _gradients["stage4"]          # [1, C, H', W']
-        activations = _activations["stage4"]         # [1, C, H', W']
-        weights     = gradients.mean(dim=[2, 3], keepdim=True)  # [1, C, 1, 1]
-
-        # Weighted combination of activation maps → ReLU (keep only positive influence)
-        cam = (weights * activations).sum(dim=1, keepdim=True)  # [1, 1, H', W']
-        cam = F.relu(cam)
-
-        # Normalize to [0, 1]
-        cam_min, cam_max = cam.min(), cam.max()
-        if cam_max > cam_min:
-            cam = (cam - cam_min) / (cam_max - cam_min + 1e-8)
-        else:
-            cam = torch.zeros_like(cam)
-
-        # Upsample Grad-CAM to match the original MRI slice resolution
-        norm_slice_tmp = extract_axial_slice(arr, z_mid)
-        h_orig, w_orig = norm_slice_tmp.shape
-        cam_up = F.interpolate(
-            cam, size=(h_orig, w_orig), mode="bilinear", align_corners=False
-        )  # [1, 1, H, W]
-        gradcam_map = cam_up.squeeze().cpu().numpy()  # [H, W]  values in [0,1]
+            norm_slice_tmp = extract_axial_slice(arr, z_mid)
+            h_orig, w_orig = norm_slice_tmp.shape
+            cam_up = F.interpolate(
+                cam, size=(h_orig, w_orig), mode="bilinear", align_corners=False
+            )
+            gradcam_map = cam_up.squeeze().cpu().numpy()
     else:
         probs = np.array([0.5, 0.5])
     # ─────────────────────────────────────────────────────────────────────
@@ -222,7 +225,7 @@ def run_model_inference(prep_nifti_path, target_slice=None):
     prob_hc = float(probs[0])
     prob_pd = float(probs[1])
 
-    threshold = get_decision_threshold(default=0.50)
+    threshold = getattr(model, "threshold", get_decision_threshold(default=0.50))
     prediction = "Parkinson's Disease" if prob_pd >= threshold else "Healthy Control"
     confidence = float(max(prob_pd, prob_hc) * 100.0)
 
