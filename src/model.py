@@ -199,6 +199,34 @@ def load_ensemble_checkpoint(ckpt_path, device="cpu"):
     return ensemble, payload
 
 
+class NeuroLensMC3_18(nn.Module):
+    """
+    3D Volumetric Mixed-Convolution ResNet (MC3-18) classifier for [B, 3, D, H, W] MRI volumes.
+    Matches `best_mc3_18_3d_v5.pth` (`backbone.stem`, `backbone.layer1..4`, `backbone.fc`).
+    """
+
+    def __init__(self, num_classes=2, pretrained=False, dropout_rate=0.5):
+        super().__init__()
+        self.arch = "mc3_18"
+        self.is_3d = True
+        self.use_view_attention = False
+
+        weights = models.video.MC3_18_Weights.DEFAULT if pretrained else None
+        self.backbone = models.video.mc3_18(weights=weights)
+        in_features = self.backbone.fc.in_features
+        self.backbone.fc = nn.Sequential(
+            nn.Dropout(p=dropout_rate),
+            nn.Linear(in_features, num_classes),
+        )
+
+    def get_gradcam_target_layer(self):
+        """Return final 3D residual stage (layer4) for 3D Grad-CAM / Grad-CAM++ hooks."""
+        return self.backbone.layer4
+
+    def forward(self, x):
+        return self.backbone(x)
+
+
 def build_model(
     num_classes=2,
     pretrained=True,
@@ -208,7 +236,13 @@ def build_model(
     drop_path_rate=0.2,
     use_view_attention=False,
 ):
-    if arch == "convnext_tiny" and not use_view_attention:
+    if arch == "mc3_18":
+        model = NeuroLensMC3_18(
+            num_classes=num_classes,
+            pretrained=pretrained,
+            dropout_rate=dropout_rate,
+        )
+    elif arch == "convnext_tiny" and not use_view_attention:
         model = NeuroLensConvNeXtTiny(
             num_classes=num_classes,
             pretrained=pretrained,

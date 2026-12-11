@@ -9,13 +9,25 @@ dist/
 build/
 *.egg
 
-# Virtual environments
+# Virtual environments & secrets
+.venv/
 venv/
 .env/
 env/
+.env
+.env.*
+!.env.example
+!.env.local.example
 
 # Large model weights (too big for GitHub without LFS)
+*.pth
 data/best_resnet18.pth
+
+# Frontend build / deps
+frontendd/node_modules/
+frontendd/.next/
+frontendd/out/
+frontendd/.env.local
 
 # Large dataset folders (raw MRI data - do NOT commit to GitHub)
 data/nifti_raw/
