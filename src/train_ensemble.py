@@ -41,6 +41,7 @@ from src.train import (
     calibrate_threshold,
     load_clean_subjects,
     plot_confusion_matrix_heatmap,
+    resolve_training_device,
     save_plot,
     train_single_fold,
 )
@@ -219,7 +220,7 @@ def train_ensemble(
 ):
     torch.manual_seed(seed)
     np.random.seed(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_training_device()
 
     out_root = Path(output_dir) if output_dir else (Path(__file__).resolve().parent.parent / "data" / "ensemble")
     plots_dir = out_root / "plots"
@@ -240,7 +241,7 @@ def train_ensemble(
     labels_dict = dict(zip(valid_ids, valid_labels))
     print(f"Ensemble Training on {device} | Subjects={len(valid_ids)} (PD={sum(valid_labels)}, HC={len(valid_labels)-sum(valid_labels)}) | Models={list(models_list)}")
     if device.type == "cpu":
-        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU for ~20-50x faster training.")
+        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU or v5e-1 TPU for ~20-50x faster training.")
     memory_cache = preload_slice_cache(valid_ids, resolved_data_dir, resolved_cache_dir, view_mode=view_mode)
 
     skf = StratifiedKFold(n_splits=cv_folds, shuffle=True, random_state=seed)

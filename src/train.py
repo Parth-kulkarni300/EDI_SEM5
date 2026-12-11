@@ -53,13 +53,96 @@ if HAS_ALT_DIR:
     ALT_PLOTS.mkdir(parents=True, exist_ok=True)
 
 
+def resolve_training_device():
+    """
+    Detect accelerator in priority order: CUDA GPU -> TorchTPU -> PyTorch/XLA TPU -> CPU.
+    """
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+
+    # 1. Native TorchTPU (PrivateUse1 'tpu' device)
+    try:
+        import torch_tpu  # noqa: F401
+        if hasattr(torch, "tpu") and torch.tpu.is_available():
+            dev = torch.device("tpu")
+            _ = (torch.ones(1, device=dev) + 1).cpu()
+            return dev
+    except Exception:
+        pass
+
+    # 2. PyTorch/XLA TPU (Colab v5e-1 PJRT runtime)
+    try:
+        has_tpu_hint = (
+            any(os.path.exists(p) for p in ("/dev/vfio", "/dev/accel0"))
+            or any(k in os.environ for k in ("PJRT_DEVICE", "TPU_NAME", "TPU_ACCELERATOR_TYPE", "COLAB_TPU_ADDR"))
+        )
+        if has_tpu_hint and "PJRT_DEVICE" not in os.environ:
+            os.environ["PJRT_DEVICE"] = "TPU"
+        import torch_xla
+        import torch_xla.core.xla_model as xm
+        if "PJRT_DEVICE" not in os.environ:
+            os.environ["PJRT_DEVICE"] = "TPU"
+        xla_dev = torch_xla.device() if hasattr(torch_xla, "device") else xm.xla_device()
+        _ = (torch.ones(1, device=xla_dev) + 1).cpu()
+        return xla_dev
+    except Exception:
+        pass
+
+    return torch.device("cpu")
+
+
+def is_xla_device(device):
+    return "xla" in str(device).lower()
+
+
+def sync_accelerator(device):
+    """Execute pending lazy XLA graphs when running on PyTorch/XLA."""
+    if not is_xla_device(device):
+        return
+    try:
+        import torch_xla
+        if hasattr(torch_xla, "sync"):
+            torch_xla.sync()
+            return
+    except Exception:
+        pass
+    import torch_xla.core.xla_model as xm
+    xm.mark_step()
+
+
+def step_optimizer(optimizer, device):
+    """Run optimizer.step() with XLA barrier when on PyTorch/XLA."""
+    if is_xla_device(device):
+        import torch_xla.core.xla_model as xm
+        xm.optimizer_step(optimizer, barrier=True)
+    else:
+        optimizer.step()
+
+
 def get_amp_tools(device):
-    """Return (autocast_ctx_factory, GradScaler) compatible across PyTorch 2.x."""
-    if device.type != "cuda":
-        return nullcontext, None
-    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
-        return (lambda: torch.amp.autocast("cuda")), torch.amp.GradScaler("cuda")
-    return torch.cuda.amp.autocast, torch.cuda.amp.GradScaler()
+    """Return (autocast_ctx_factory, GradScaler) across CUDA, TPU/XLA (bfloat16), and CPU."""
+    if device.type == "cuda":
+        if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
+            return (lambda: torch.amp.autocast("cuda")), torch.amp.GradScaler("cuda")
+        return torch.cuda.amp.autocast, torch.cuda.amp.GradScaler()
+
+    if is_xla_device(device):
+        try:
+            with torch.amp.autocast("xla", dtype=torch.bfloat16):
+                pass
+            return (lambda: torch.amp.autocast("xla", dtype=torch.bfloat16)), None
+        except Exception:
+            return nullcontext, None
+
+    if device.type == "tpu":
+        try:
+            with torch.amp.autocast("tpu", dtype=torch.bfloat16):
+                pass
+            return (lambda: torch.amp.autocast("tpu", dtype=torch.bfloat16)), None
+        except Exception:
+            return nullcontext, None
+
+    return nullcontext, None
 
 
 def freeze_batchnorm(model):
@@ -373,41 +456,49 @@ def _get_imagenet_stats(device):
     return _IMAGENET_STATS_CACHE[key]
 
 
+def _apply_random_rotation(x, angles_rad):
+    cos_a = torch.cos(angles_rad)
+    sin_a = torch.sin(angles_rad)
+    zeros = torch.zeros_like(angles_rad)
+    theta = torch.stack([
+        torch.stack([cos_a, -sin_a, zeros], dim=-1),
+        torch.stack([sin_a, cos_a, zeros], dim=-1),
+    ], dim=1)
+    grid = F.affine_grid(theta, x.shape, align_corners=False)
+    return F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+
+
 def prepare_batch_tensors(x_batch, device, is_train=False):
     """
     Transfer uint8 [B, K, 3, H, W] (or [B, 3, H, W]) to device and run
-    vectorized GPU augmentation + ImageNet normalization instead of slow per-slice PIL ops.
+    vectorized augmentation + ImageNet normalization instead of slow per-slice PIL ops.
     """
-    is_already_float = (x_batch.dtype != torch.uint8)
-    x = x_batch.to(device, non_blocking=True)
-    if is_already_float:
-        return x
+    if x_batch.dtype != torch.uint8:
+        return x_batch.to(device, non_blocking=(device.type == "cuda"))
 
-    orig_shape = x.shape
-    if x.ndim == 5:
-        bsz, k_views, c, h, w = orig_shape
-        x = x.view(bsz * k_views, c, h, w)
+    orig_shape = x_batch.shape
+    is_5d = (x_batch.ndim == 5)
+    x_cpu = x_batch.view(orig_shape[0] * orig_shape[1], orig_shape[2], orig_shape[3], orig_shape[4]) if is_5d else x_batch
+    n = x_cpu.shape[0]
+    on_tpu = is_xla_device(device) or (device.type == "tpu")
 
-    x = x.float().div_(255.0)
-    n = x.shape[0]
+    if on_tpu and is_train and n > 0:
+        # Run bilinear grid_sample on CPU so XLA/TPU keeps a pure static Conv/MatMul graph
+        x_cpu_f = x_cpu.float().div_(255.0)
+        angles = (torch.rand(n) * 14.0 - 7.0) * (math.pi / 180.0)
+        x_cpu_f = _apply_random_rotation(x_cpu_f, angles)
+        x = x_cpu_f.to(device)
+    else:
+        x = x_cpu.to(device, non_blocking=(device.type == "cuda")).float().div_(255.0)
 
     if is_train and n > 0:
         # Random horizontal flip (p=0.5 per slice)
         flip_mask = torch.rand(n, 1, 1, 1, device=device) < 0.5
-        if torch.any(flip_mask):
-            x = torch.where(flip_mask, torch.flip(x, dims=[-1]), x)
+        x = torch.where(flip_mask, torch.flip(x, dims=[-1]), x)
 
-        # Random rotation [-7, +7] degrees via single batched affine grid
-        angles = (torch.rand(n, device=device) * 14.0 - 7.0) * (math.pi / 180.0)
-        cos_a = torch.cos(angles)
-        sin_a = torch.sin(angles)
-        zeros = torch.zeros_like(angles)
-        theta = torch.stack([
-            torch.stack([cos_a, -sin_a, zeros], dim=-1),
-            torch.stack([sin_a, cos_a, zeros], dim=-1),
-        ], dim=1)
-        grid = F.affine_grid(theta, x.shape, align_corners=False)
-        x = F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=False)
+        if not on_tpu:
+            angles = (torch.rand(n, device=device) * 14.0 - 7.0) * (math.pi / 180.0)
+            x = _apply_random_rotation(x, angles)
 
         # Random brightness & contrast jitter (±0.08)
         bright = 1.0 + (torch.rand(n, 1, 1, 1, device=device) * 0.16 - 0.08)
@@ -419,7 +510,7 @@ def prepare_batch_tensors(x_batch, device, is_train=False):
     mean, std = _get_imagenet_stats(device)
     x = (x - mean) / std
 
-    if len(orig_shape) == 5:
+    if is_5d:
         x = x.view(orig_shape)
     return x
 
@@ -459,6 +550,7 @@ def eval_dataset_probs(model, ds, device, criterion=None, use_tta=True, batch_si
 
                 probs_list.extend(probs.cpu().tolist())
                 targets_list.extend(y_b.tolist())
+                sync_accelerator(device)
     else:
         with torch.no_grad():
             for i in range(len(ds)):
@@ -610,12 +702,13 @@ def train_single_fold(
             bsz, k_slices = x_bag.shape[0], x_bag.shape[1]
 
             if mixup_alpha > 0.0 and bsz > 1:
-                lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+                lam_val = float(np.random.beta(mixup_alpha, mixup_alpha))
+                lam_t = torch.tensor(lam_val, device=device, dtype=torch.float32)
                 perm = torch.randperm(bsz, device=device)
-                x_mixed = lam * x_bag + (1.0 - lam) * x_bag[perm]
+                x_mixed = lam_t * x_bag + (1.0 - lam_t) * x_bag[perm]
                 y_a, y_b_perm = y_b_dev, y_b_dev[perm]
             else:
-                lam = 1.0
+                lam_t = None
                 x_mixed = x_bag
                 y_a, y_b_perm = y_b_dev, y_b_dev
 
@@ -626,7 +719,10 @@ def train_single_fold(
                 else:
                     flat_out = model(x_mixed.view(bsz * k_slices, 3, 224, 224))
                     bag_logits = flat_out.view(bsz, k_slices, 2).mean(dim=1)
-                loss = lam * criterion(bag_logits, y_a) + (1.0 - lam) * criterion(bag_logits, y_b_perm)
+                if lam_t is not None:
+                    loss = lam_t * criterion(bag_logits, y_a) + (1.0 - lam_t) * criterion(bag_logits, y_b_perm)
+                else:
+                    loss = criterion(bag_logits, y_a)
 
             if scaler is not None:
                 scaler.scale(loss).backward()
@@ -637,7 +733,7 @@ def train_single_fold(
             else:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-                optimizer.step()
+                step_optimizer(optimizer, device)
 
             running_loss += loss.item() * bsz
             all_preds.extend(torch.argmax(bag_logits.detach(), dim=1).cpu().numpy())
@@ -683,8 +779,9 @@ def train_single_fold(
     if best_state_cpu is not None:
         torch.save(best_state_cpu, ckpt_path)
         model.load_state_dict({k: v.to(device) for k, v in best_state_cpu.items()})
+        sync_accelerator(device)
     else:
-        torch.save(model.state_dict(), ckpt_path)
+        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()}, ckpt_path)
 
     oof_probs, oof_targets, _ = eval_dataset_probs(model, val_ds, device, use_tta=True)
     print(f"  >>> Fold finished in {time.time() - fold_t0:.1f}s | Best Val AUC={best_val_auc:.4f}")
@@ -751,10 +848,10 @@ def train_and_evaluate(
 
     torch.manual_seed(seed)
     np.random.seed(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_training_device()
     print(f"\nUsing device: {device} | Arch: {arch} | View: {view_mode} | min_depth={min_depth} | CV folds={cv_folds}")
     if device.type == "cpu":
-        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU for ~20-50x faster training.")
+        print("WARNING: Running on CPU! In Google Colab, select Runtime -> Change runtime type -> T4 GPU or v5e-1 TPU for ~20-50x faster training.")
     print(
         f"Config: {epochs} epochs | batch={batch_size} | warmup={warmup_epochs} | ft_warmup={ft_warmup_epochs} | "
         f"early_stop={early_stop} | blocks={unfreeze_blocks} | llrd_mid={llrd_mid_mult}x | "
