@@ -40,7 +40,7 @@ export function ImageStack({
   className,
 }: ImageStackProps) {
   return (
-    <div className={cn('relative aspect-square w-full overflow-hidden rounded-md bg-background', className)}>
+    <div className={cn('relative aspect-square w-full overflow-hidden rounded-xl bg-[#0D1E15]', className)}>
       <img src={baseSrc} alt={alt} className="absolute inset-0 size-full object-contain" />
       {overlaySrc ? (
         <img
@@ -53,7 +53,7 @@ export function ImageStack({
       ) : null}
       {showRoi ? <RoiReticle /> : null}
       {label ? (
-        <span className="absolute left-2 top-2 rounded bg-background/80 px-2 py-1 font-mono text-sm text-foreground/80">
+        <span className="absolute left-2.5 top-2.5 rounded-lg border border-[#F3EDE2]/20 bg-[#0D2117]/85 px-2.5 py-1 font-mono text-xs font-medium text-[#F7F2E9] backdrop-blur-sm">
           {label}
         </span>
       ) : null}

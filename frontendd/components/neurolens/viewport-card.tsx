@@ -139,7 +139,7 @@ export function ViewportCard({
   const isOpacityEnabled = mode === 'planes' || mode === 'side' || mode === 'overlay'
 
   return (
-    <section aria-labelledby="viewport-heading" className="glass-panel min-w-0 space-y-5 rounded-2xl p-4 md:p-5">
+    <section aria-labelledby="viewport-heading" className="glass-panel min-w-0 space-y-5 rounded-3xl p-5">
       <div className="flex flex-wrap items-center gap-3">
         <h2 id="viewport-heading" className="sr-only">
           3D and 2D Radiology Viewport
@@ -147,7 +147,7 @@ export function ViewportCard({
         <div
           role="group"
           aria-label="Viewport mode"
-          className="inline-flex flex-wrap rounded-lg border border-white/10 bg-black/30 p-1"
+          className="neu-inset inline-flex flex-wrap rounded-2xl p-1"
         >
           {VIEWPORT_MODES.map((option) => {
             const isActive = option.value === mode
@@ -159,10 +159,10 @@ export function ViewportCard({
                 aria-pressed={isActive}
                 onClick={() => setMode(option.value)}
                 className={cn(
-                  'inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium transition',
+                  'inline-flex h-8 items-center gap-1.5 rounded-xl px-3 text-xs font-medium transition',
                   isActive
-                    ? 'bg-slate-100 text-slate-950'
-                    : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-100',
+                    ? 'neu-btn-primary'
+                    : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 {Icon ? <Icon className="size-3.5" aria-hidden /> : null}
@@ -175,7 +175,7 @@ export function ViewportCard({
         {is2D ? (
           <div className="ml-auto flex flex-wrap items-center gap-3">
             <label
-              className={cn('flex items-center gap-2 text-xs text-slate-300', !isOpacityEnabled && 'opacity-40')}
+              className={cn('flex items-center gap-2 text-xs text-muted-foreground', !isOpacityEnabled && 'opacity-40')}
             >
               Heatmap
               <input
@@ -186,9 +186,9 @@ export function ViewportCard({
                 value={overlayOpacity}
                 disabled={!isOpacityEnabled}
                 onChange={(event) => setOverlayOpacity(Number(event.target.value))}
-                className="w-24 accent-blue-500"
+                className="w-24 accent-primary"
               />
-              <span className="w-9 font-mono text-slate-100">{`${overlayOpacity}%`}</span>
+              <span className="w-9 font-mono font-medium text-foreground">{`${overlayOpacity}%`}</span>
             </label>
             <button
               type="button"
@@ -196,10 +196,10 @@ export function ViewportCard({
               disabled={!isOpacityEnabled}
               onClick={() => setShowRoi((current) => !current)}
               className={cn(
-                'h-8 rounded-lg border px-3 text-xs font-medium transition disabled:opacity-40',
+                'h-8 rounded-xl px-3 text-xs font-semibold transition disabled:opacity-40',
                 showRoi
-                  ? 'border-blue-500/45 bg-blue-500/15 text-blue-200'
-                  : 'border-white/12 text-slate-300 hover:text-white',
+                  ? 'neu-btn-primary'
+                  : 'neu-btn-soft text-muted-foreground hover:text-foreground',
               )}
             >
               SNpc ROI
@@ -227,13 +227,15 @@ export function ViewportCard({
         />
       ) : (
         <>
-          <div className="overflow-hidden rounded-xl border border-white/10 bg-black/70 p-3">
-            <ViewportCanvas2D
-              prediction={prediction}
-              mode={mode}
-              overlayOpacity={overlayOpacity}
-              showRoi={showRoi}
-            />
+          <div className="neu-inset overflow-hidden rounded-2xl p-3">
+            <div className="overflow-hidden rounded-xl bg-[#0F2017] p-2">
+              <ViewportCanvas2D
+                prediction={prediction}
+                mode={mode}
+                overlayOpacity={overlayOpacity}
+                showRoi={showRoi}
+              />
+            </div>
           </div>
           <SliceScrubber
             value={sliceValue}

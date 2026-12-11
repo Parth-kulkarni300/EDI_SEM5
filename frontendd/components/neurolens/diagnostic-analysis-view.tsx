@@ -108,7 +108,7 @@ export function AnalysisActions({ onNewScan }: { onNewScan: () => void }) {
       <button
         type="button"
         onClick={onNewScan}
-        className="inline-flex h-9 items-center gap-2 rounded-lg border border-white/12 bg-white/[0.04] px-3 text-xs font-medium text-slate-200 transition hover:bg-white/[0.09]"
+        className="neu-btn-soft inline-flex h-9 items-center gap-2 rounded-xl px-3.5 text-xs font-semibold text-foreground transition"
       >
         <Plus className="size-4" aria-hidden />
         New Scan
@@ -116,7 +116,7 @@ export function AnalysisActions({ onNewScan }: { onNewScan: () => void }) {
       <button
         type="button"
         onClick={() => window.print()}
-        className="inline-flex h-9 items-center gap-2 rounded-lg bg-slate-100 px-3.5 text-xs font-semibold text-slate-950 transition hover:bg-white"
+        className="neu-btn-primary inline-flex h-9 items-center gap-2 rounded-xl px-4 text-xs font-semibold transition"
       >
         <FileDown className="size-4" aria-hidden />
         Export Report (PDF)
@@ -127,16 +127,16 @@ export function AnalysisActions({ onNewScan }: { onNewScan: () => void }) {
 
 export function AnalysisEmptyState({ onStart }: { onStart: () => void }) {
   return (
-    <section className="glass-panel mx-auto flex min-h-[55dvh] max-w-xl flex-col items-center justify-center gap-4 rounded-2xl p-8 text-center">
-      <h2 className="text-lg font-semibold text-slate-100">No MRI scan analyzed yet</h2>
-      <p className="max-w-md text-sm text-slate-400">
+    <section className="glass-panel mx-auto flex min-h-[55dvh] max-w-xl flex-col items-center justify-center gap-4 rounded-3xl p-8 text-center">
+      <h2 className="font-display text-xl font-semibold text-foreground">No MRI scan analyzed yet</h2>
+      <p className="max-w-md text-sm text-muted-foreground">
         Upload a brain MRI scan on the Home screen to see your Parkinson’s likelihood percentage, interactive 360° 3D
         Grad-CAM++ brain model, and clinical reasoning.
       </p>
       <button
         type="button"
         onClick={onStart}
-        className="inline-flex h-10 items-center rounded-lg bg-blue-600 px-5 text-sm font-semibold text-white transition hover:bg-blue-500"
+        className="neu-btn-primary inline-flex h-10 items-center rounded-xl px-5 text-sm font-semibold transition"
       >
         Go to MRI Upload
       </button>

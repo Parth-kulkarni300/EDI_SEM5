@@ -4,6 +4,7 @@ import { type FormEvent, useState } from 'react'
 import { DECISION_THRESHOLD, DEFAULT_API_BASE_URL, DEFAULT_SLICE_COUNT } from '@/lib/neurolens/config'
 import type { ApiMode, ConnectionSettings, DataSource } from '@/lib/neurolens/types'
 import { cn } from '@/lib/utils'
+import { useThemeMode } from './theme-toggle'
 
 const MODE_OPTIONS: { value: ApiMode; label: string }[] = [
   { value: 'live', label: 'Live FastAPI' },
@@ -41,6 +42,7 @@ type SettingsViewProps = {
 
 export function SettingsView({ connection, dataSource, onModeChange, onBaseUrlApply }: SettingsViewProps) {
   const [draftBaseUrl, setDraftBaseUrl] = useState(connection.baseUrl)
+  const { theme, setTheme } = useThemeMode()
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -49,19 +51,17 @@ export function SettingsView({ connection, dataSource, onModeChange, onBaseUrlAp
 
   return (
     <div className="mx-auto grid max-w-5xl items-start gap-6 lg:grid-cols-2">
-      <section aria-labelledby="endpoint-heading" className="glass-panel space-y-6 rounded-2xl p-6">
+      <section aria-labelledby="endpoint-heading" className="glass-panel space-y-6 rounded-3xl p-6">
         <div className="space-y-1">
-          <h2 id="endpoint-heading" className="text-base font-semibold text-slate-100">
+          <h2 id="endpoint-heading" className="font-display text-lg font-semibold text-foreground">
             Inference Endpoint
           </h2>
-          <p className="text-sm text-slate-400">Choose where MRI scans, chat queries, and doctor lookups are routed.</p>
+          <p className="text-sm text-muted-foreground">
+            Choose where MRI scans, chat queries, and doctor lookups are routed.
+          </p>
         </div>
 
-        <div
-          role="group"
-          aria-label="Data source mode"
-          className="inline-flex rounded-lg border border-white/10 bg-black/30 p-1"
-        >
+        <div role="group" aria-label="Data source mode" className="neu-inset inline-flex rounded-2xl p-1">
           {MODE_OPTIONS.map((option) => {
             const isActive = connection.mode === option.value
             return (
@@ -71,8 +71,8 @@ export function SettingsView({ connection, dataSource, onModeChange, onBaseUrlAp
                 aria-pressed={isActive}
                 onClick={() => onModeChange(option.value)}
                 className={cn(
-                  'h-8 rounded-md px-3.5 text-xs font-medium transition',
-                  isActive ? 'bg-slate-100 text-slate-950' : 'text-slate-400 hover:text-slate-100',
+                  'h-8 rounded-xl px-4 text-xs font-semibold transition',
+                  isActive ? 'neu-btn-primary' : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 {option.label}
@@ -82,39 +82,60 @@ export function SettingsView({ connection, dataSource, onModeChange, onBaseUrlAp
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-2">
-          <label htmlFor="api-base-url" className="text-xs font-medium text-slate-300">
+          <label htmlFor="api-base-url" className="text-xs font-medium text-foreground">
             API Base URL
           </label>
-          <div className="flex gap-2">
+          <div className="flex gap-2.5">
             <input
               id="api-base-url"
               type="url"
               spellCheck={false}
               value={draftBaseUrl}
               onChange={(event) => setDraftBaseUrl(event.target.value)}
-              className="glass-input h-10 min-w-0 flex-1 rounded-lg px-3 font-mono text-sm"
+              className="glass-input h-10 min-w-0 flex-1 rounded-xl px-3 font-mono text-sm"
             />
-            <button
-              type="submit"
-              className="h-10 rounded-lg border border-white/12 bg-white/[0.04] px-4 text-sm font-medium text-slate-200 transition hover:bg-white/[0.08]"
-            >
+            <button type="submit" className="neu-btn-soft h-10 rounded-xl px-4 text-sm font-semibold text-primary">
               Apply
             </button>
           </div>
         </form>
 
-        <p className="text-xs text-slate-400">{describeConnection(dataSource, connection.baseUrl)}</p>
+        <p className="text-xs text-muted-foreground">{describeConnection(dataSource, connection.baseUrl)}</p>
+
+        <div className="space-y-2 border-t border-border pt-4">
+          <p className="text-xs font-medium text-foreground">Appearance Theme</p>
+          <div className="neu-inset inline-flex rounded-2xl p-1">
+            {(
+              [
+                ['light', 'Warm Parchment (Light)'],
+                ['dark', 'Deep Forest (Dark)'],
+              ] as const
+            ).map(([tKey, label]) => (
+              <button
+                key={tKey}
+                type="button"
+                onClick={() => setTheme(tKey)}
+                className={cn(
+                  'h-8 rounded-xl px-3.5 text-xs font-semibold transition',
+                  theme === tKey ? 'neu-btn-primary' : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
       </section>
 
-      <section aria-labelledby="model-heading" className="glass-panel space-y-4 rounded-2xl p-6">
-        <h2 id="model-heading" className="text-base font-semibold text-slate-100">
+      <section aria-labelledby="model-heading" className="glass-panel space-y-4 rounded-3xl p-6">
+        <h2 id="model-heading" className="font-display text-lg font-semibold text-foreground">
           Model &amp; Pipeline Specs
         </h2>
-        <dl className="divide-y divide-white/10">
+        <dl className="divide-y divide-border">
           {MODEL_ROWS.map((row) => (
             <div key={row.term} className="flex flex-wrap justify-between gap-2 py-3">
-              <dt className="text-sm text-slate-400">{row.term}</dt>
-              <dd className="font-mono text-xs text-slate-200">{row.detail}</dd>
+              <dt className="text-sm text-muted-foreground">{row.term}</dt>
+              <dd className="font-mono text-xs font-medium text-foreground">{row.detail}</dd>
             </div>
           ))}
         </dl>

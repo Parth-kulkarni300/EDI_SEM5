@@ -22,11 +22,11 @@ export function SliceScrubber({ value, sliceCount, disabled, isUpdating, onChang
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <label htmlFor="slice-range" className="text-sm font-medium">
+        <label htmlFor="slice-range" className="text-sm font-medium text-foreground">
           Axial slice
         </label>
         <p className="font-mono text-sm text-muted-foreground">
-          Slice <span className="text-foreground">{value}</span>
+          Slice <span className="font-semibold text-foreground">{value}</span>
           {` / ${lastIndex}`}
         </p>
       </div>
@@ -40,7 +40,7 @@ export function SliceScrubber({ value, sliceCount, disabled, isUpdating, onChang
         disabled={disabled}
         aria-describedby="slice-help"
         onChange={(event) => onChange(Number(event.target.value))}
-        className="w-full accent-foreground disabled:opacity-40"
+        className="w-full accent-primary disabled:opacity-40"
       />
       <div role="group" aria-label="Slice presets" className="flex flex-wrap gap-2">
         {SLICE_PRESETS.map((preset) => {
@@ -54,10 +54,10 @@ export function SliceScrubber({ value, sliceCount, disabled, isUpdating, onChang
               aria-pressed={isActive}
               onClick={() => onChange(index)}
               className={cn(
-                'h-8 rounded-full border px-3 text-sm transition-colors disabled:opacity-40',
+                'h-8 rounded-full px-3.5 text-xs font-medium transition-all disabled:opacity-40',
                 isActive
-                  ? 'border-foreground bg-foreground text-background'
-                  : 'border-border-strong text-muted-foreground hover:text-foreground',
+                  ? 'neu-btn-primary'
+                  : 'neu-btn-soft text-muted-foreground hover:text-foreground',
               )}
             >
               {preset.label}
@@ -65,7 +65,7 @@ export function SliceScrubber({ value, sliceCount, disabled, isUpdating, onChang
           )
         })}
       </div>
-      <p id="slice-help" className="text-sm text-muted-foreground">
+      <p id="slice-help" className="text-xs text-muted-foreground">
         {helpText}
       </p>
     </div>

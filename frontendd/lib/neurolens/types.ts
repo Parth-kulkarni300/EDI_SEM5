@@ -161,9 +161,12 @@ export type NearbyDoctor = {
   distance_km: number
   address: string
   phone: string
+  website?: string
+  opening_hours?: string
   lat: number
   lon: number
   is_neuro_priority: boolean
+  is_parkinson_focus?: boolean
   maps_url: string
 }
 
@@ -173,5 +176,6 @@ export type NearbyDoctorsResponse = {
     lon: number
     label: string
   }
+  google_maps_parkinson_url?: string
   doctors: NearbyDoctor[]
 }

@@ -553,7 +553,7 @@ export function Brain3DViewer({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-slate-950/50 p-1">
+        <div className="neu-inset flex flex-wrap items-center gap-1 rounded-2xl p-1">
           {(
             [
               ['free', '360° Free'],
@@ -568,10 +568,10 @@ export function Brain3DViewer({
               type="button"
               onClick={() => applyPreset(key)}
               className={cn(
-                'rounded-lg px-2.5 py-1.5 text-xs font-medium transition-all',
+                'rounded-xl px-3 py-1.5 text-xs font-medium transition-all',
                 activePreset === key
-                  ? 'bg-sky-400 text-slate-950 shadow-sm'
-                  : 'text-slate-300 hover:bg-white/10 hover:text-white',
+                  ? 'neu-btn-primary'
+                  : 'text-muted-foreground hover:text-foreground',
               )}
             >
               {label}
@@ -580,7 +580,7 @@ export function Brain3DViewer({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex rounded-xl border border-white/10 bg-slate-950/50 p-0.5">
+          <div className="neu-inset inline-flex rounded-2xl p-1">
             {(
               [
                 ['solid', 'Solid Brain', Eye],
@@ -593,10 +593,10 @@ export function Brain3DViewer({
                 type="button"
                 onClick={() => setViewMode(modeKey)}
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition',
+                  'inline-flex items-center gap-1 rounded-xl px-2.5 py-1 text-xs font-medium transition',
                   viewMode === modeKey
-                    ? 'bg-white/15 text-white'
-                    : 'text-slate-400 hover:text-slate-200',
+                    ? 'neu-btn-soft text-primary font-semibold'
+                    : 'text-muted-foreground hover:text-foreground',
                 )}
               >
                 <Icon className="size-3" />
@@ -609,10 +609,10 @@ export function Brain3DViewer({
             type="button"
             onClick={() => setShowGradcam((v) => !v)}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition',
+              'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold transition',
               showGradcam
-                ? 'border-rose-400/45 bg-rose-500/15 text-rose-200'
-                : 'border-white/10 bg-slate-950/40 text-slate-300',
+                ? 'neu-btn-primary'
+                : 'neu-btn-soft text-muted-foreground',
             )}
           >
             <Sparkles className="size-3.5" />
@@ -622,120 +622,122 @@ export function Brain3DViewer({
           <button
             type="button"
             onClick={() => setAutoRotate((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/40 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10"
+            className="neu-btn-soft inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-primary"
             title={autoRotate ? 'Pause rotation' : 'Resume rotation'}
           >
-            {autoRotate ? <Pause className="size-3.5 text-sky-400" /> : <Play className="size-3.5 text-sky-400" />}
+            {autoRotate ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
           </button>
         </div>
       </div>
 
       {/* Live XAI Contributing Factors -> Direct 3D Brain Target Bar */}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/10 bg-slate-950/55 px-3 py-2 text-xs">
-        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-slate-400">
-          <Crosshair className="size-3.5 text-sky-400" />
+      <div className="neu-inset flex flex-wrap items-center gap-2 rounded-2xl px-3.5 py-2.5 text-xs">
+        <span className="inline-flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-muted-foreground">
+          <Crosshair className="size-3.5 text-primary" />
           Focus on 3D Brain:
         </span>
         <button
           type="button"
           onClick={() => toggleRegionFocus('snpc')}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition',
+            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-medium transition',
             focusedRegion === 'snpc'
-              ? 'border-rose-400 bg-rose-500/25 text-white'
-              : 'border-rose-500/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20',
+              ? 'neu-btn-primary'
+              : 'neu-btn-soft text-foreground',
           )}
         >
-          <span className="size-2 rounded-full bg-rose-500" />
+          <span className="size-2 rounded-full bg-[#B93838]" />
           Substantia Nigra · {midbrainFocus}%
         </button>
         <button
           type="button"
           onClick={() => toggleRegionFocus('basal')}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition',
+            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-medium transition',
             focusedRegion === 'basal'
-              ? 'border-yellow-400 bg-yellow-500/25 text-white'
-              : 'border-yellow-500/30 bg-yellow-500/10 text-yellow-200 hover:bg-yellow-500/20',
+              ? 'neu-btn-primary'
+              : 'neu-btn-soft text-foreground',
           )}
         >
-          <span className="size-2 rounded-full bg-yellow-400" />
+          <span className="size-2 rounded-full bg-[#C98A1D]" />
           Basal Ganglia · {basalFocus}%
         </button>
         <button
           type="button"
           onClick={() => toggleRegionFocus('boundary')}
           className={cn(
-            'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-medium transition',
+            'inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 font-medium transition',
             focusedRegion === 'boundary'
-              ? 'border-amber-400 bg-amber-500/25 text-white'
-              : 'border-white/15 bg-white/[0.04] text-slate-300 hover:bg-white/[0.1]',
+              ? 'neu-btn-primary'
+              : 'neu-btn-soft text-foreground',
           )}
         >
-          <span className="size-2 rounded-full bg-amber-400" />
+          <span className="size-2 rounded-full bg-primary" />
           Cortex / Margin · {boundaryFocus}%
         </button>
         {planeImportance ? (
-          <span className="ml-auto font-mono text-[11px] text-sky-300">
+          <span className="ml-auto font-mono text-[11px] font-medium text-primary">
             Top Plane: {topPlaneLabel} ({planeImportance[topPlaneLabel.toLowerCase() as keyof PlaneImportance] ?? 0}%)
             {containmentPct != null ? ` · Brain Focus ${containmentPct}%` : ''}
           </span>
         ) : null}
       </div>
 
-      <div className="relative h-[470px] w-full overflow-hidden rounded-2xl border border-white/15 bg-[radial-gradient(circle_at_center,rgba(14,116,144,0.28)_0%,rgba(6,13,31,0.96)_76%)]">
-        <div ref={mountRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
+      <div className="neu-inset relative h-[470px] w-full overflow-hidden rounded-3xl p-1.5">
+        <div className="relative h-full w-full overflow-hidden rounded-[20px] bg-[radial-gradient(circle_at_center,#214B36_0%,#0E2318_78%)]">
+          <div ref={mountRef} className="h-full w-full cursor-grab active:cursor-grabbing" />
 
-        {!isLoaded ? (
-          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-slate-300">
-            <div className="size-6 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
-            Loading studio-grade Z-Anatomy 3D human brain…
-          </div>
-        ) : null}
-
-        <div className="pointer-events-none absolute left-4 top-4 flex flex-col gap-2">
-          <div className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-slate-950/75 px-3 py-1.5 text-xs backdrop-blur-md">
-            <span
-              className={cn(
-                'size-2 rounded-full',
-                isParkinsonsDetected ? 'bg-rose-500 animate-pulse' : 'bg-teal-400',
-              )}
-            />
-            <span className="font-medium text-slate-100">
-              {focusedRegion === 'snpc'
-                ? `Focused: Substantia Nigra / Midbrain (${midbrainFocus}% attribution)`
-                : focusedRegion === 'basal'
-                  ? `Focused: Basal Ganglia / Putamen (${basalFocus}% attribution)`
-                  : focusedRegion === 'boundary'
-                    ? `Focused: Cortical Margin (${boundaryFocus}% attribution)`
-                    : isParkinsonsDetected
-                      ? `ConvNeXt-Tiny Peak Focus: ${peakRegion}`
-                      : `Healthy Pattern · Low Midbrain Saliency (${midbrainFocus}%)`}
-            </span>
-          </div>
-
-          {hoveredPart ? (
-            <div className="inline-flex w-fit items-center gap-2 rounded-full border border-sky-400/30 bg-slate-950/75 px-3 py-1 font-mono text-[11px] text-sky-200 backdrop-blur-md">
-              Structure: {hoveredPart}
+          {!isLoaded ? (
+            <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-xs text-[#E8E0D2]">
+              <div className="size-6 animate-spin rounded-full border-2 border-[#E8E0D2] border-t-transparent" />
+              Loading studio-grade Z-Anatomy 3D human brain…
             </div>
           ) : null}
-        </div>
 
-        <div className="pointer-events-none absolute bottom-4 left-4 right-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
-          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-1.5 backdrop-blur-md">
-            <span className="flex items-center gap-1.5">
-              <span className="size-2.5 rounded-full bg-rose-500" /> Substantia Nigra ({midbrainFocus}%)
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="size-2.5 rounded-full bg-orange-500" /> Midbrain
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="size-2.5 rounded-full bg-yellow-400" /> Basal Ganglia ({basalFocus}%)
+          <div className="pointer-events-none absolute left-4 top-4 flex flex-col gap-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#F3EDE2]/20 bg-[#0D2117]/80 px-3.5 py-1.5 text-xs backdrop-blur-md">
+              <span
+                className={cn(
+                  'size-2 rounded-full',
+                  isParkinsonsDetected ? 'bg-rose-400 animate-pulse' : 'bg-emerald-400',
+                )}
+              />
+              <span className="font-medium text-[#F7F2E9]">
+                {focusedRegion === 'snpc'
+                  ? `Focused: Substantia Nigra / Midbrain (${midbrainFocus}% attribution)`
+                  : focusedRegion === 'basal'
+                    ? `Focused: Basal Ganglia / Putamen (${basalFocus}% attribution)`
+                    : focusedRegion === 'boundary'
+                      ? `Focused: Cortical Margin (${boundaryFocus}% attribution)`
+                      : isParkinsonsDetected
+                        ? `ConvNeXt-Tiny Peak Focus: ${peakRegion}`
+                        : `Healthy Pattern · Low Midbrain Saliency (${midbrainFocus}%)`}
+              </span>
+            </div>
+
+            {hoveredPart ? (
+              <div className="inline-flex w-fit items-center gap-2 rounded-full border border-[#F3EDE2]/20 bg-[#0D2117]/80 px-3 py-1 font-mono text-[11px] text-[#E8E0D2] backdrop-blur-md">
+                Structure: {hoveredPart}
+              </div>
+            ) : null}
+          </div>
+
+          <div className="pointer-events-none absolute bottom-4 left-4 right-4 flex flex-wrap items-center justify-between gap-2 text-xs text-[#EFE8DB]">
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[#F3EDE2]/15 bg-[#0D2117]/80 px-3 py-1.5 backdrop-blur-md">
+              <span className="flex items-center gap-1.5">
+                <span className="size-2.5 rounded-full bg-rose-500" /> Substantia Nigra ({midbrainFocus}%)
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="size-2.5 rounded-full bg-orange-400" /> Midbrain
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="size-2.5 rounded-full bg-yellow-400" /> Basal Ganglia ({basalFocus}%)
+              </span>
+            </div>
+            <span className="inline-flex items-center gap-1.5 rounded-xl border border-[#F3EDE2]/15 bg-[#0D2117]/80 px-3 py-1.5 backdrop-blur-md">
+              <RotateCcw className="size-3 text-emerald-300" /> Drag to rotate 360° · Click factors above to target
             </span>
           </div>
-          <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-1.5 backdrop-blur-md">
-            <RotateCcw className="size-3 text-sky-400" /> Drag to rotate 360° · Click factors above to target
-          </span>
         </div>
       </div>
     </div>

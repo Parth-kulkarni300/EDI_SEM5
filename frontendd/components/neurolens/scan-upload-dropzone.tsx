@@ -33,19 +33,19 @@ export function ScanUploadDropzone({ pendingFile, onFileSelected, onClearFile }:
 
   if (pendingFile) {
     return (
-      <div className="flex items-center gap-4 rounded-xl border border-border-strong bg-background p-4">
-        <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-surface-raised">
+      <div className="neu-inset flex items-center gap-4 rounded-2xl p-4">
+        <span className="neu-btn-soft grid size-10 shrink-0 place-items-center rounded-xl text-primary">
           <FileText className="size-5" aria-hidden />
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium">{pendingFile.name}</p>
-          <p className="font-mono text-sm text-muted-foreground">{formatFileSize(pendingFile.size)}</p>
+          <p className="truncate text-sm font-medium text-foreground">{pendingFile.name}</p>
+          <p className="font-mono text-xs text-muted-foreground">{formatFileSize(pendingFile.size)}</p>
         </div>
         <button
           type="button"
           onClick={onClearFile}
           aria-label="Remove selected file"
-          className="grid size-9 place-items-center rounded-lg text-muted-foreground transition-colors hover:bg-surface-raised hover:text-foreground"
+          className="neu-btn-soft grid size-9 place-items-center rounded-xl text-muted-foreground transition hover:text-foreground"
         >
           <X className="size-4" aria-hidden />
         </button>
@@ -62,19 +62,21 @@ export function ScanUploadDropzone({ pendingFile, onFileSelected, onClearFile }:
       onDragLeave={() => setIsDragging(false)}
       onDrop={handleDrop}
       className={cn(
-        'flex flex-col items-center rounded-xl border border-dashed px-6 py-10 text-center transition-colors',
-        isDragging ? 'border-foreground/60 bg-surface-raised' : 'border-border-strong hover:bg-surface-raised/50',
+        'neu-inset flex flex-col items-center rounded-2xl px-6 py-10 text-center transition-all',
+        isDragging ? 'ring-2 ring-primary/40' : '',
       )}
     >
-      <span className="grid size-11 place-items-center rounded-lg bg-surface-raised">
+      <span className="neu-btn-soft grid size-12 place-items-center rounded-2xl text-primary">
         <Upload className="size-5" aria-hidden />
       </span>
-      <p className="mt-4 text-base font-medium">Drop a T1 NIfTI volume or axial slice</p>
-      <p className="mt-1 text-sm text-muted-foreground">.nii, .nii.gz, .png, .jpg</p>
+      <p className="font-display mt-4 text-base font-semibold text-foreground">
+        Drop a T1 NIfTI volume or axial slice
+      </p>
+      <p className="mt-1 text-xs text-muted-foreground">.nii, .nii.gz, .png, .jpg</p>
       <button
         type="button"
         onClick={() => inputRef.current?.click()}
-        className="mt-5 inline-flex h-9 items-center rounded-lg border border-border-strong px-4 text-sm font-medium transition-colors hover:bg-surface-raised"
+        className="neu-btn-soft mt-5 inline-flex h-9 items-center rounded-xl px-4 text-xs font-semibold text-primary transition"
       >
         Browse files
       </button>

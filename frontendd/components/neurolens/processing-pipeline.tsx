@@ -21,15 +21,15 @@ export function ProcessingPipeline({ activeStep }: ProcessingPipelineProps) {
             {isLast ? null : (
               <span
                 aria-hidden
-                className={cn('absolute left-3 top-6 bottom-0 w-px', isDone ? 'bg-foreground/50' : 'bg-border')}
+                className={cn('absolute left-3.5 top-7 bottom-0 w-px', isDone ? 'bg-primary/60' : 'bg-border-strong')}
               />
             )}
             <span
               className={cn(
-                'relative grid size-6 shrink-0 place-items-center rounded-full border text-sm',
-                isDone && 'border-foreground bg-foreground text-background',
-                isActive && 'border-foreground text-foreground',
-                !isDone && !isActive && 'border-border text-muted-foreground',
+                'relative grid size-7 shrink-0 place-items-center rounded-full text-xs font-semibold',
+                isDone && 'neu-btn-primary',
+                isActive && 'neu-btn-soft border border-primary/40 text-primary',
+                !isDone && !isActive && 'neu-inset text-muted-foreground',
               )}
             >
               {isDone ? (
@@ -40,7 +40,7 @@ export function ProcessingPipeline({ activeStep }: ProcessingPipelineProps) {
                 <span className="font-mono">{index + 1}</span>
               )}
             </span>
-            <p className={cn('pt-0.5 text-sm', isDone || isActive ? 'text-foreground' : 'text-muted-foreground')}>
+            <p className={cn('pt-1 text-sm', isDone || isActive ? 'font-medium text-foreground' : 'text-muted-foreground')}>
               {label}
             </p>
           </li>

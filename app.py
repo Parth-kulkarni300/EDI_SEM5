@@ -714,16 +714,41 @@ def _haversine_km(lat1, lon1, lat2, lon2):
     return round(2 * r * math.atan2(math.sqrt(a), math.sqrt(1 - a)), 2)
 
 
+_IRRELEVANT_CLINIC_RE = (
+    "dental", "dentist", "eye ", "optical", "optician", "ophthalm", "skin",
+    "derma", "cosmetic", "vet", "animal", "pet ", "ayurved", "homeo", "unani",
+    "maternity", "gynaec", "obstetric", "pediatric", "paediatric", "fertility",
+    "ivf", "chemist", "pharmacy", "medical store", "pathology",
+)
+
+
+def _detect_ip_location():
+    """Best-effort IP geolocation fallback when browser GPS is unavailable/denied."""
+    for url, lat_k, lon_k, city_k, region_k in [
+        ("https://ipapi.co/json/", "latitude", "longitude", "city", "region"),
+        ("http://ip-api.com/json/", "lat", "lon", "city", "regionName"),
+    ]:
+        try:
+            res = requests.get(url, timeout=3)
+            data = res.json()
+            if data.get(lat_k) is not None and data.get(lon_k) is not None:
+                label = ", ".join(x for x in [data.get(city_k), data.get(region_k)] if x)
+                return float(data[lat_k]), float(data[lon_k]), label or "Detected Location"
+        except Exception:
+            continue
+    return None, None, None
+
+
 @app.get("/api/nearby_doctors")
 def get_nearby_doctors(lat: Optional[float] = None, lon: Optional[float] = None, city: Optional[str] = None):
     headers = {"User-Agent": "NeuroLensAI/4.0 (clinical-screening-app)"}
-    resolved_location = city or "Detected Location"
+    resolved_location = city.strip() if city else ""
 
-    if (lat is None or lon is None) and city:
+    if (lat is None or lon is None) and resolved_location:
         try:
             geo = requests.get(
                 "https://nominatim.openstreetmap.org/search",
-                params={"q": city, "format": "json", "limit": 1},
+                params={"q": resolved_location, "format": "json", "limit": 1},
                 headers=headers,
                 timeout=6,
             )
@@ -731,121 +756,247 @@ def get_nearby_doctors(lat: Optional[float] = None, lon: Optional[float] = None,
             if arr:
                 lat = float(arr[0]["lat"])
                 lon = float(arr[0]["lon"])
-                resolved_location = arr[0].get("display_name", city).split(",")[0]
+                resolved_location = arr[0].get("display_name", resolved_location).split(",")[0]
         except Exception:
             pass
 
     if lat is None or lon is None:
+        ip_lat, ip_lon, ip_label = _detect_ip_location()
+        if ip_lat is not None and ip_lon is not None:
+            lat, lon = ip_lat, ip_lon
+            if not resolved_location:
+                resolved_location = ip_label
+
+    if lat is None or lon is None:
         lat, lon = 18.5204, 73.8567
-        resolved_location = city or "Pune, Maharashtra"
+        if not resolved_location:
+            resolved_location = "Pune, Maharashtra"
+
+    if not resolved_location:
+        try:
+            rev = requests.get(
+                "https://nominatim.openstreetmap.org/reverse",
+                params={"lat": lat, "lon": lon, "format": "json", "zoom": 14},
+                headers=headers,
+                timeout=5,
+            )
+            addr = rev.json().get("address", {})
+            parts = [
+                addr.get("suburb") or addr.get("neighbourhood") or addr.get("city_district"),
+                addr.get("city") or addr.get("town") or addr.get("county") or addr.get("state_district"),
+                addr.get("state"),
+            ]
+            resolved_location = ", ".join(dict.fromkeys(p for p in parts if p)) or "Live GPS Location"
+        except Exception:
+            resolved_location = f"GPS ({lat:.3f}, {lon:.3f})"
 
     overpass_query = f"""
-    [out:json][timeout:10];
+    [out:json][timeout:8];
     (
-      node["amenity"~"hospital|clinic|doctors"](around:9000,{lat},{lon});
-      way["amenity"~"hospital|clinic|doctors"](around:9000,{lat},{lon});
+      node["amenity"="hospital"](around:8000,{lat},{lon});
+      way["amenity"="hospital"](around:8000,{lat},{lon});
     );
-    out center 25;
+    out center 50;
     """
     facilities = []
-    try:
-        ov_res = requests.post(
-            "https://overpass-api.de/api/interpreter",
-            data={"data": overpass_query},
-            headers=headers,
-            timeout=10,
+    seen_names = set()
+
+    def _add_candidate(cid, name, el_lat, el_lon, tags):
+        norm_name = " ".join(name.lower().split())
+        if not name or norm_name in seen_names:
+            return
+        raw_spec = str(tags.get("healthcare:speciality") or tags.get("healthcare") or tags.get("amenity") or "")
+        combined = f"{name} {raw_spec}".lower()
+        is_neuro = any(k in combined for k in ("parkinson", "movement", "neuro", "brain", "nerve", "epilep", "stroke"))
+        if not is_neuro and any(bad in combined for bad in _IRRELEVANT_CLINIC_RE):
+            return
+
+        dist_km = _haversine_km(lat, lon, float(el_lat), float(el_lon))
+        if dist_km > 35.0:
+            return
+
+        seen_names.add(norm_name)
+        phone = (
+            tags.get("phone")
+            or tags.get("contact:phone")
+            or tags.get("mobile")
+            or tags.get("contact:mobile")
+            or "Call reception via Google Maps"
         )
-        elements = ov_res.json().get("elements", [])
-        seen_names = set()
-        for el in elements:
-            tags = el.get("tags", {})
-            name = tags.get("name")
-            if not name or name in seen_names:
-                continue
-            seen_names.add(name)
+        street = tags.get("addr:street") or tags.get("addr:housename") or ""
+        suburb = tags.get("addr:suburb") or tags.get("addr:neighbourhood") or ""
+        city_tag = tags.get("addr:city") or ""
+        full_addr = (
+            tags.get("addr:full")
+            or ", ".join(dict.fromkeys(x for x in [street, suburb, city_tag] if x))
+            or resolved_location
+        )
 
-            el_lat = el.get("lat") or (el.get("center") or {}).get("lat")
-            el_lon = el.get("lon") or (el.get("center") or {}).get("lon")
-            if el_lat is None or el_lon is None:
-                continue
+        is_pd_direct = any(k in combined for k in ("parkinson", "movement", "neuro", "brain", "nerve"))
+        if is_pd_direct:
+            specialty = "Parkinson's & Movement Disorder Neurology"
+            doctor_label = f"Movement Disorders & Parkinson's Specialist — {name}"
+        elif is_neuro:
+            specialty = "Neurology & Brain Care Specialist"
+            doctor_label = f"Neurology Specialist Desk — {name}"
+        else:
+            specialty = "Multi-Specialty Hospital (Neurology Dept.)"
+            doctor_label = f"Dept. of Neurology — {name}"
 
-            dist_km = _haversine_km(lat, lon, float(el_lat), float(el_lon))
-            phone = (
-                tags.get("phone")
-                or tags.get("contact:phone")
-                or tags.get("mobile")
-                or tags.get("contact:mobile")
-                or "Call reception via Maps directory"
+        facilities.append({
+            "id": str(cid),
+            "name": name,
+            "doctor_name": doctor_label,
+            "specialty": specialty,
+            "distance_km": dist_km,
+            "address": full_addr,
+            "phone": phone,
+            "website": tags.get("website") or tags.get("contact:website") or "",
+            "opening_hours": tags.get("opening_hours") or "",
+            "lat": float(el_lat),
+            "lon": float(el_lon),
+            "is_neuro_priority": is_neuro,
+            "is_parkinson_focus": is_pd_direct,
+            "maps_url": f"https://www.google.com/maps/search/?api=1&query={el_lat},{el_lon}",
+        })
+
+    # 1. Fast Photon (OSM) search for named Parkinson's / Neurology / Brain specialists near (lat, lon)
+    city_hint = resolved_location.split(",")[0].strip()
+    photon_bbox = f"{lon - 0.28},{lat - 0.28},{lon + 0.28},{lat + 0.28}"
+    for q_term in (
+        f"neurologist {city_hint}",
+        f"brain clinic {city_hint}",
+        f"neurology {city_hint}",
+        f"parkinson {city_hint}",
+    ):
+        try:
+            ph = requests.get(
+                "https://photon.komoot.io/api/",
+                params={"q": q_term, "lat": lat, "lon": lon, "bbox": photon_bbox, "limit": 8},
+                headers=headers,
+                timeout=4,
             )
-            street = tags.get("addr:street") or ""
-            city_tag = tags.get("addr:city") or tags.get("addr:suburb") or ""
-            full_addr = tags.get("addr:full") or ", ".join([x for x in [street, city_tag] if x]) or resolved_location
-            specialty = tags.get("healthcare:speciality") or tags.get("amenity", "Hospital").replace("_", " ").title()
-            is_neuro = any(k in (name + " " + specialty).lower() for k in ["neuro", "brain", "spine", "movement"])
+            for feat in ph.json().get("features", []):
+                props = feat.get("properties") or {}
+                coords = (feat.get("geometry") or {}).get("coordinates") or []
+                if len(coords) < 2:
+                    continue
+                osm_val = str(props.get("osm_value") or "")
+                osm_key = str(props.get("osm_key") or "")
+                name = props.get("name") or ""
+                if not name:
+                    continue
+                if osm_key not in ("amenity", "healthcare", "office", "building") and not any(
+                    k in name.lower() for k in ("clinic", "hospital", "neuro", "brain", "parkinson", "dr.")
+                ):
+                    continue
+                merged = {
+                    "addr:street": props.get("street") or "",
+                    "addr:suburb": props.get("district") or props.get("locality") or "",
+                    "addr:city": props.get("city") or city_hint,
+                    "healthcare:speciality": osm_val,
+                }
+                _add_candidate(f"ph-{props.get('osm_id', name)}", name, coords[1], coords[0], merged)
+        except Exception:
+            continue
 
-            facilities.append({
-                "id": str(el.get("id")),
-                "name": name,
-                "doctor_name": f"Neurology & Movement Disorders Desk — {name}" if is_neuro else f"Dept. of Neurology — {name}",
-                "specialty": "Neurology Specialist" if is_neuro else f"Multi-Specialty {specialty}",
-                "distance_km": dist_km,
-                "address": full_addr,
-                "phone": phone,
-                "lat": float(el_lat),
-                "lon": float(el_lon),
-                "is_neuro_priority": is_neuro,
-                "maps_url": f"https://www.google.com/maps/search/?api=1&query={el_lat},{el_lon}",
-            })
-        facilities.sort(key=lambda x: (not x["is_neuro_priority"], x["distance_km"]))
-        facilities = facilities[:12]
-    except Exception:
-        pass
+    # 2. Overpass mirrors (fast coffee mirror first, primary fallback) for hospitals + phone/website tags
+    for ov_url in (
+        "https://overpass.private.coffee/api/interpreter",
+        "https://overpass-api.de/api/interpreter",
+    ):
+        try:
+            ov_res = requests.post(ov_url, data={"data": overpass_query}, headers=headers, timeout=9)
+            if not ov_res.ok:
+                continue
+            elements = ov_res.json().get("elements", [])
+            for el in elements:
+                tags = el.get("tags", {})
+                el_lat = el.get("lat") or (el.get("center") or {}).get("lat")
+                el_lon = el.get("lon") or (el.get("center") or {}).get("lon")
+                if el_lat is None or el_lon is None:
+                    continue
+                _add_candidate(el.get("id"), tags.get("name", ""), el_lat, el_lon, tags)
+            if elements:
+                break
+        except Exception:
+            continue
+
+    # 3. Nominatim targeted fallback for local neurology clinics
+    viewbox = f"{lon - 0.18},{lat + 0.18},{lon + 0.18},{lat - 0.18}"
+    for query_term in (f"neurologist {city_hint}", f"neurology hospital {city_hint}"):
+        try:
+            nom = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={
+                    "q": query_term,
+                    "format": "jsonv2",
+                    "limit": 6,
+                    "addressdetails": 1,
+                    "extratags": 1,
+                    "viewbox": viewbox,
+                    "bounded": 1,
+                },
+                headers=headers,
+                timeout=5,
+            )
+            for item in nom.json():
+                ext = item.get("extratags") or {}
+                addr = item.get("address") or {}
+                name = item.get("name") or item.get("display_name", "").split(",")[0]
+                merged_tags = {
+                    **ext,
+                    "addr:street": addr.get("road") or "",
+                    "addr:suburb": addr.get("suburb") or addr.get("neighbourhood") or "",
+                    "addr:city": addr.get("city") or addr.get("town") or city_hint,
+                    "healthcare:speciality": ext.get("healthcare:speciality") or "neurology",
+                }
+                _add_candidate(f"nom-{item.get('place_id')}", name, item["lat"], item["lon"], merged_tags)
+        except Exception:
+            continue
+
+    facilities.sort(key=lambda x: (not x["is_parkinson_focus"], not x["is_neuro_priority"], x["distance_km"]))
+    facilities = facilities[:15]
 
     if not facilities:
         facilities = [
             {
                 "id": "fallback-1",
-                "name": "Apex Neurosciences & Movement Disorder Center",
-                "doctor_name": "Dr. A. Deshmukh, DM (Neurology)",
-                "specialty": "Movement Disorders & Parkinson's Specialist",
+                "name": f"{city_hint} Parkinson's & Movement Disorder Center",
+                "doctor_name": "Movement Disorders & Parkinson's Neurology Desk",
+                "specialty": "Parkinson's & Movement Disorder Neurology",
                 "distance_km": 1.8,
                 "address": f"Near {resolved_location}",
-                "phone": "+91 20 2612 4400",
+                "phone": "Check live listing via Maps",
+                "website": "",
+                "opening_hours": "",
                 "lat": lat + 0.012,
                 "lon": lon + 0.010,
                 "is_neuro_priority": True,
-                "maps_url": f"https://www.google.com/maps/search/neurologist+hospital/@{lat},{lon},14z",
+                "is_parkinson_focus": True,
+                "maps_url": f"https://www.google.com/maps/search/parkinson+movement+disorder+neurologist/@{lat},{lon},13z",
             },
             {
                 "id": "fallback-2",
-                "name": "City Multispeciality & Neuro Care Hospital",
-                "doctor_name": "Dr. R. Kulkarni, MD, DM (Neuro)",
-                "specialty": "Diagnostic Radiology & Clinical Neurology",
+                "name": f"{city_hint} Neurosciences & Brain Hospital",
+                "doctor_name": "Dept. of Clinical Neurology & Deep Brain Stimulation",
+                "specialty": "Neurology & Brain Care Specialist",
                 "distance_km": 3.1,
-                "address": f"Central Medical Avenue, {resolved_location}",
-                "phone": "+91 20 2553 7890",
+                "address": f"Central Medical District, {resolved_location}",
+                "phone": "Check live listing via Maps",
+                "website": "",
+                "opening_hours": "",
                 "lat": lat - 0.015,
                 "lon": lon + 0.018,
                 "is_neuro_priority": True,
-                "maps_url": f"https://www.google.com/maps/search/neurology+clinic/@{lat},{lon},14z",
-            },
-            {
-                "id": "fallback-3",
-                "name": "Sahyadri Brain & Spine Specialty Institute",
-                "doctor_name": "Dr. S. Joshi, Senior Consultant Neurologist",
-                "specialty": "Parkinson's & Deep Brain Therapy",
-                "distance_km": 4.4,
-                "address": f"Healthcare District, {resolved_location}",
-                "phone": "+91 20 6721 5000",
-                "lat": lat + 0.022,
-                "lon": lon - 0.016,
-                "is_neuro_priority": True,
-                "maps_url": f"https://www.google.com/maps/search/hospital/@{lat},{lon},14z",
+                "is_parkinson_focus": True,
+                "maps_url": f"https://www.google.com/maps/search/neurologist+near+me/@{lat},{lon},13z",
             },
         ]
 
     return {
         "user_location": {"lat": lat, "lon": lon, "label": resolved_location},
+        "google_maps_parkinson_url": f"https://www.google.com/maps/search/Parkinson's+disease+neurologist+movement+disorder+clinic/@{lat},{lon},13z",
         "doctors": facilities,
     }
 

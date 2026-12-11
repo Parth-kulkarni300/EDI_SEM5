@@ -11,6 +11,7 @@ import { type FormEvent, useState } from 'react'
 import { getFirebaseAuth, googleProvider, isFirebaseConfigured, saveUserProfile } from '@/lib/firebase'
 import type { PatientProfile } from '@/lib/neurolens/types'
 import { BrandMark } from './brand-mark'
+import { ThemeToggle } from './theme-toggle'
 
 type AuthViewProps = {
   onSuccess: (profile: PatientProfile) => void
@@ -60,7 +61,6 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
 
     const auth = getFirebaseAuth()
     if (!auth) {
-      // Local fallback when Firebase keys are not yet populated in .env.local
       onSuccess({ name: fallbackName, email: email.trim(), age: age.trim() || undefined })
       return
     }
@@ -120,37 +120,40 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
   return (
     <div className="flex min-h-dvh flex-col items-center justify-center px-4 py-10">
       <div className="w-full max-w-md space-y-5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex items-center gap-2 text-sm text-slate-400 transition hover:text-slate-100"
-        >
-          <ArrowLeft className="size-4" />
-          Back
-        </button>
+        <div className="flex items-center justify-between">
+          <button
+            type="button"
+            onClick={onBack}
+            className="neu-btn-soft inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm text-muted-foreground transition hover:text-foreground"
+          >
+            <ArrowLeft className="size-4" />
+            Back
+          </button>
+          <ThemeToggle compact={false} />
+        </div>
 
-        <div className="glass-panel rounded-2xl p-7">
+        <div className="glass-panel rounded-3xl p-8">
           <div className="mb-6 flex items-center gap-3">
             <BrandMark />
             <div>
-              <h1 className="text-lg font-semibold text-slate-100">
+              <h1 className="font-display text-xl font-semibold text-foreground">
                 {mode === 'login' ? 'Sign in to NeuroLens' : 'Create Patient Account'}
               </h1>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-muted-foreground">
                 {firebaseReady ? 'Secured with Firebase Authentication' : 'Patient Portal Access'}
               </p>
             </div>
           </div>
 
-          <div className="mb-5 grid grid-cols-2 rounded-lg border border-white/10 bg-black/25 p-1">
+          <div className="neu-inset mb-6 grid grid-cols-2 rounded-xl p-1">
             <button
               type="button"
               onClick={() => {
                 setMode('login')
                 setError('')
               }}
-              className={`rounded-md py-1.5 text-sm font-medium transition ${
-                mode === 'login' ? 'bg-slate-100 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              className={`rounded-lg py-1.5 text-sm font-medium transition ${
+                mode === 'login' ? 'neu-btn-primary' : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               Sign in
@@ -161,8 +164,8 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
                 setMode('signup')
                 setError('')
               }}
-              className={`rounded-md py-1.5 text-sm font-medium transition ${
-                mode === 'signup' ? 'bg-slate-100 text-slate-950' : 'text-slate-400 hover:text-slate-200'
+              className={`rounded-lg py-1.5 text-sm font-medium transition ${
+                mode === 'signup' ? 'neu-btn-primary' : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               Create account
@@ -173,23 +176,23 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
             {mode === 'signup' ? (
               <div className="grid gap-3 sm:grid-cols-3">
                 <div className="space-y-1.5 sm:col-span-2">
-                  <label htmlFor="auth-name" className="text-xs font-medium text-slate-300">
+                  <label htmlFor="auth-name" className="text-xs font-medium text-foreground">
                     Full Name
                   </label>
                   <div className="relative">
-                    <User className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-500" />
+                    <User className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                     <input
                       id="auth-name"
                       type="text"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="Parth Kulkarni"
-                      className="glass-input h-10 w-full rounded-lg pl-9 pr-3 text-sm"
+                      className="glass-input h-10 w-full rounded-xl pl-9 pr-3 text-sm"
                     />
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <label htmlFor="auth-age" className="text-xs font-medium text-slate-300">
+                  <label htmlFor="auth-age" className="text-xs font-medium text-foreground">
                     Age
                   </label>
                   <input
@@ -200,52 +203,52 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
                     value={age}
                     onChange={(e) => setAge(e.target.value)}
                     placeholder="58"
-                    className="glass-input h-10 w-full rounded-lg px-3 text-sm"
+                    className="glass-input h-10 w-full rounded-xl px-3 text-sm"
                   />
                 </div>
               </div>
             ) : null}
 
             <div className="space-y-1.5">
-              <label htmlFor="auth-email" className="text-xs font-medium text-slate-300">
+              <label htmlFor="auth-email" className="text-xs font-medium text-foreground">
                 Email
               </label>
               <div className="relative">
-                <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-500" />
+                <Mail className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <input
                   id="auth-email"
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="name@example.com"
-                  className="glass-input h-10 w-full rounded-lg pl-9 pr-3 text-sm"
+                  className="glass-input h-10 w-full rounded-xl pl-9 pr-3 text-sm"
                 />
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <label htmlFor="auth-password" className="text-xs font-medium text-slate-300">
+              <label htmlFor="auth-password" className="text-xs font-medium text-foreground">
                 Password
               </label>
               <div className="relative">
-                <Lock className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-500" />
+                <Lock className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
                 <input
                   id="auth-password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="glass-input h-10 w-full rounded-lg pl-9 pr-3 text-sm"
+                  className="glass-input h-10 w-full rounded-xl pl-9 pr-3 text-sm"
                 />
               </div>
             </div>
 
-            {error ? <p className="text-xs text-rose-400">{error}</p> : null}
+            {error ? <p className="text-xs font-medium text-danger">{error}</p> : null}
 
             <button
               type="submit"
               disabled={isLoading}
-              className="flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-blue-600 text-sm font-semibold text-white transition hover:bg-blue-500 disabled:opacity-50"
+              className="neu-btn-primary flex h-11 w-full items-center justify-center gap-2 rounded-xl text-sm font-semibold transition disabled:opacity-50"
             >
               {isLoading ? 'Please wait…' : mode === 'login' ? 'Sign in' : 'Create account'}
               <ArrowRight className="size-4" />
@@ -257,22 +260,22 @@ export function AuthView({ onSuccess, onBack }: AuthViewProps) {
               type="button"
               disabled={isLoading}
               onClick={() => void handleGoogleLogin()}
-              className="mt-3 flex h-10 w-full items-center justify-center rounded-lg border border-white/12 bg-white/[0.04] text-sm font-medium text-slate-200 transition hover:bg-white/[0.08]"
+              className="neu-btn-soft mt-3 flex h-10 w-full items-center justify-center rounded-xl text-sm font-medium transition"
             >
               Continue with Google
             </button>
           ) : (
-            <p className="mt-4 rounded-lg border border-white/10 bg-black/20 p-2.5 text-[11px] leading-relaxed text-slate-400">
-              Firebase keys not detected in <code className="font-mono text-slate-300">frontendd/.env.local</code>. Local
-              session mode active; add Firebase config keys to enable cloud auth.
+            <p className="neu-inset mt-4 rounded-xl p-3 text-[11px] leading-relaxed text-muted-foreground">
+              Firebase keys not detected in <code className="font-mono text-foreground">frontendd/.env.local</code>.
+              Local session mode active; add Firebase config keys to enable cloud auth.
             </p>
           )}
 
-          <div className="mt-4 border-t border-white/10 pt-4">
+          <div className="mt-4 border-t border-border pt-4">
             <button
               type="button"
               onClick={() => onSuccess({ name: 'Guest Patient', email: 'guest@neurolens.local' })}
-              className="flex h-9 w-full items-center justify-center rounded-lg text-xs font-medium text-slate-400 transition hover:bg-white/[0.05] hover:text-slate-200"
+              className="flex h-9 w-full items-center justify-center rounded-xl text-xs font-medium text-muted-foreground transition hover:bg-surface-raised hover:text-foreground"
             >
               Continue as Guest
             </button>

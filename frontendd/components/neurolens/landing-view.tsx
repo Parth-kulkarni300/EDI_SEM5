@@ -1,7 +1,6 @@
-'use client'
-
-import { ArrowRight, Brain, FileText, MapPin, MessageSquare, ShieldCheck } from 'lucide-react'
+import { ArrowRight, Bot, Brain, MapPin, ShieldCheck, Upload } from 'lucide-react'
 import { BrandMark } from './brand-mark'
+import { ThemeToggle } from './theme-toggle'
 
 type LandingViewProps = {
   onGetStarted: () => void
@@ -11,34 +10,34 @@ type LandingViewProps = {
 const WORKFLOW_STEPS = [
   {
     step: '01',
-    title: 'MRI & Medical History Intake',
-    detail: 'Upload a T1 brain MRI (.nii, .nii.gz, .png, .jpg) along with prior doctor prescriptions and symptoms.',
+    title: 'MRI & History Intake',
+    detail: 'Upload a brain MRI scan (.nii, .nii.gz, .png, .jpg) and optionally attach a doctor prescription or clinical notes.',
   },
   {
     step: '02',
-    title: '3D Anatomical Grad-CAM Analysis',
-    detail: '2.5D ResNet18 estimates Parkinson’s likelihood and highlights affected Substantia Nigra & Basal Ganglia regions in 3D.',
+    title: 'ConvNeXt-Tiny & 3D Grad-CAM++',
+    detail: 'Generates Parkinson’s likelihood, multi-plane Stage 3+4 saliency, and maps hotspots directly onto a 360° 3D brain.',
   },
   {
     step: '03',
-    title: 'Clinical Assistant & Neurologist Referral',
-    detail: 'Ask scan-specific questions via AI Assistant, export a formal PDF report, or locate nearby neurologists.',
+    title: 'AI Assistant & Neurologist Finder',
+    detail: 'Ask scan-grounded questions, export a formal PDF clinical report, and find nearby neurologists via live GPS.',
   },
 ]
 
 const CAPABILITIES = [
   {
+    icon: Upload,
+    title: 'Simple MRI & Report Upload',
+    description: 'Supports 3D NIfTI volumes and 2D axial slices with optional prescription & symptom context.',
+  },
+  {
     icon: Brain,
     title: '360° Z-Anatomy 3D Brain',
-    description: 'Inspect deep-brain structures with Layer4 Grad-CAM thermal mapping inside an interactive 3D atlas.',
+    description: 'Inspect Substantia Nigra and Basal Ganglia saliency interactively with X-Ray & Cutaway modes.',
   },
   {
-    icon: FileText,
-    title: 'Doctor-Ready PDF Summary',
-    description: 'Generate a clean clinical report containing probabilities, axial MRI slices, saliency metrics, and prescriptions.',
-  },
-  {
-    icon: MessageSquare,
+    icon: Bot,
     title: 'Scan-Grounded AI Assistant',
     description: 'Discuss your exact MRI findings, percentages, and highlighted regions in plain language.',
   },
@@ -53,26 +52,27 @@ export function LandingView({ onGetStarted, onSignIn }: LandingViewProps) {
   return (
     <div className="min-h-dvh px-4 py-6 md:px-10">
       {/* Header */}
-      <header className="glass-panel mx-auto flex max-w-6xl items-center justify-between rounded-2xl px-5 py-3.5">
+      <header className="glass-panel mx-auto flex max-w-6xl items-center justify-between rounded-2xl px-6 py-4">
         <div className="flex items-center gap-3">
           <BrandMark />
           <div>
-            <span className="text-base font-semibold tracking-tight text-slate-100">NeuroLens</span>
-            <p className="text-xs text-slate-400">Clinical MRI Explainability</p>
+            <span className="font-display text-lg font-semibold text-foreground">NeuroLens</span>
+            <p className="text-xs text-muted-foreground">Clinical MRI Explainability</p>
           </div>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-3">
+          <ThemeToggle />
           <button
             type="button"
             onClick={onSignIn}
-            className="rounded-lg border border-white/12 bg-white/[0.04] px-4 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/[0.08]"
+            className="neu-btn-soft rounded-xl px-4 py-2 text-sm font-medium transition"
           >
             Sign in
           </button>
           <button
             type="button"
             onClick={onGetStarted}
-            className="inline-flex items-center gap-2 rounded-lg bg-slate-100 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-white"
+            className="neu-btn-primary inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition"
           >
             Open Workspace
             <ArrowRight className="size-4" />
@@ -81,25 +81,25 @@ export function LandingView({ onGetStarted, onSignIn }: LandingViewProps) {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto mt-16 max-w-6xl space-y-20 pb-16">
+      <main className="mx-auto mt-14 max-w-6xl space-y-16 pb-16">
         <section className="grid items-center gap-12 lg:grid-cols-[1.15fr_0.85fr]">
           <div className="space-y-6">
-            <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-medium text-slate-300">
-              <ShieldCheck className="size-3.5 text-emerald-400" />
+            <div className="neu-inset inline-flex items-center gap-2 rounded-full px-3.5 py-1.5 text-xs font-medium text-primary">
+              <ShieldCheck className="size-3.5 text-primary" />
               Explainable Parkinson’s Decision Support
             </div>
-            <h1 className="text-balance text-4xl font-semibold tracking-tight text-slate-50 md:text-5xl">
+            <h1 className="font-display text-balance text-4xl font-semibold leading-[1.12] text-foreground md:text-5xl">
               Neuroimaging screening with 3D anatomical explainability.
             </h1>
-            <p className="max-w-xl text-pretty text-base leading-relaxed text-slate-400 md:text-lg">
+            <p className="max-w-xl text-pretty text-base leading-relaxed text-muted-foreground md:text-lg">
               NeuroLens analyzes structural brain MRI scans with a 2.5D ConvNeXt-Tiny model, maps multi-plane Stage 3+4
               Grad-CAM++ evidence onto a 360° anatomical brain atlas, and prepares clear clinical reports for neurologists.
             </p>
-            <div className="flex flex-wrap items-center gap-3 pt-2">
+            <div className="flex flex-wrap items-center gap-3.5 pt-2">
               <button
                 type="button"
                 onClick={onGetStarted}
-                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-3 text-sm font-semibold text-white transition hover:bg-blue-500"
+                className="neu-btn-primary inline-flex items-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition"
               >
                 Start MRI Screening
                 <ArrowRight className="size-4" />
@@ -107,7 +107,7 @@ export function LandingView({ onGetStarted, onSignIn }: LandingViewProps) {
               <button
                 type="button"
                 onClick={onSignIn}
-                className="rounded-lg border border-white/12 bg-white/[0.04] px-5 py-3 text-sm font-medium text-slate-200 transition hover:bg-white/[0.08]"
+                className="neu-btn-soft rounded-xl px-5 py-3 text-sm font-medium transition"
               >
                 Patient Sign In
               </button>
@@ -115,15 +115,17 @@ export function LandingView({ onGetStarted, onSignIn }: LandingViewProps) {
           </div>
 
           {/* Clean Clinical Workflow Card */}
-          <div className="glass-panel rounded-2xl p-6">
-            <p className="font-mono text-xs uppercase tracking-wider text-slate-400">Diagnostic Workflow</p>
-            <div className="mt-5 divide-y divide-white/10">
+          <div className="glass-panel rounded-3xl p-7">
+            <p className="font-mono text-xs uppercase tracking-widest text-primary">Diagnostic Workflow</p>
+            <div className="mt-5 divide-y divide-border">
               {WORKFLOW_STEPS.map((item) => (
                 <div key={item.step} className="flex gap-4 py-4 first:pt-0 last:pb-0">
-                  <span className="font-mono text-xs font-semibold text-blue-400">{item.step}</span>
+                  <span className="neu-inset flex size-7 shrink-0 items-center justify-center rounded-lg font-mono text-xs font-semibold text-primary">
+                    {item.step}
+                  </span>
                   <div className="space-y-1">
-                    <h2 className="text-sm font-semibold text-slate-100">{item.title}</h2>
-                    <p className="text-xs leading-relaxed text-slate-400">{item.detail}</p>
+                    <h2 className="font-display text-base font-semibold text-foreground">{item.title}</h2>
+                    <p className="text-xs leading-relaxed text-muted-foreground">{item.detail}</p>
                   </div>
                 </div>
               ))}
@@ -132,14 +134,16 @@ export function LandingView({ onGetStarted, onSignIn }: LandingViewProps) {
         </section>
 
         {/* Capabilities */}
-        <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <section className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
           {CAPABILITIES.map((cap) => {
             const Icon = cap.icon
             return (
               <div key={cap.title} className="glass-card rounded-2xl p-5">
-                <Icon className="size-5 text-blue-400" />
-                <h2 className="mt-4 text-sm font-semibold text-slate-100">{cap.title}</h2>
-                <p className="mt-1.5 text-xs leading-relaxed text-slate-400">{cap.description}</p>
+                <span className="neu-btn-soft inline-flex size-9 items-center justify-center rounded-xl text-primary">
+                  <Icon className="size-4" />
+                </span>
+                <h2 className="font-display mt-4 text-base font-semibold text-foreground">{cap.title}</h2>
+                <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{cap.description}</p>
               </div>
             )
           })}

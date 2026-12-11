@@ -1,10 +1,27 @@
 import { Analytics } from '@vercel/analytics/next'
 import type { Metadata, Viewport } from 'next'
-import { Geist_Mono, Inter } from 'next/font/google'
+import { Bodoni_Moda, DM_Sans, Geist_Mono } from 'next/font/google'
 import './globals.css'
 
-const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'swap' })
-const geistMono = Geist_Mono({ subsets: ['latin'], variable: '--font-geist-mono', display: 'swap' })
+const bodoniModa = Bodoni_Moda({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-bodoni',
+  display: 'swap',
+})
+
+const dmSans = DM_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-dm-sans',
+  display: 'swap',
+})
+
+const geistMono = Geist_Mono({
+  subsets: ['latin'],
+  variable: '--font-geist-mono',
+  display: 'swap',
+})
 
 export const metadata: Metadata = {
   title: 'NeuroLens AI | 3D Explainable Parkinson’s Screening',
@@ -14,9 +31,11 @@ export const metadata: Metadata = {
 }
 
 export const viewport: Viewport = {
-  themeColor: '#09090b',
-  colorScheme: 'dark',
+  themeColor: '#F3EDE2',
+  colorScheme: 'light dark',
 }
+
+const THEME_INIT_SCRIPT = `(function(){try{var t=localStorage.getItem('neurolens-theme');if(t==='dark'){document.documentElement.classList.add('dark');}}catch(e){}})();`
 
 export default function RootLayout({
   children,
@@ -24,8 +43,15 @@ export default function RootLayout({
   children: React.ReactNode
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} ${geistMono.variable} dark bg-background`}>
-      <body className="font-sans antialiased">
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className={`${bodoniModa.variable} ${dmSans.variable} ${geistMono.variable} bg-background`}
+    >
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
+      </head>
+      <body className="font-sans text-foreground antialiased">
         {children}
         {process.env.NODE_ENV === 'production' ? <Analytics /> : null}
       </body>

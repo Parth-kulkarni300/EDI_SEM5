@@ -16,7 +16,7 @@ type NavItem = {
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'upload', label: 'Home & MRI Upload', hint: 'Scan + Medical History', icon: UploadCloud },
-  { id: 'analysis', label: '3D Analysis & XAI', hint: '360° Grad-CAM & Risk %', icon: ScanSearch },
+  { id: 'analysis', label: '3D Analysis & XAI', hint: '360° Grad-CAM++ & Risk %', icon: ScanSearch },
   { id: 'chatbot', label: 'AI Neuro-Assistant', hint: 'Ask about your results', icon: Bot },
   { id: 'doctors', label: 'Connect to Doctor', hint: 'Live hospitals & phones', icon: MapPin },
   { id: 'settings', label: 'Pipeline & Settings', hint: 'API & model config', icon: SlidersHorizontal },
@@ -39,7 +39,7 @@ export function SidebarNav({
   onSelectView,
   onSignOut,
 }: SidebarNavProps) {
-  const initials = (patient?.name || 'PG')
+  const initials = (patient?.name || 'NL')
     .split(' ')
     .slice(0, 2)
     .map((s) => s[0]?.toUpperCase())
@@ -50,40 +50,40 @@ export function SidebarNav({
       id="sidebar-nav"
       aria-label="Primary"
       className={cn(
-        'glass-panel sticky top-0 z-40 flex h-dvh shrink-0 flex-col overflow-hidden border-r border-white/10 transition-[width,opacity] duration-200 print:hidden',
-        isOpen ? 'w-[260px] opacity-100' : 'w-0 border-r-0 opacity-0',
+        'sticky top-0 z-40 flex h-dvh shrink-0 flex-col overflow-hidden bg-background transition-[width,opacity] duration-200 print:hidden',
+        isOpen ? 'w-[268px] border-r border-border opacity-100' : 'w-0 border-r-0 opacity-0',
       )}
     >
       {/* Brand Header */}
-      <div className="flex items-center gap-3 border-b border-white/10 px-5 py-4">
+      <div className="flex items-center gap-3 border-b border-border px-5 py-4">
         <BrandMark />
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-semibold tracking-tight text-slate-100">NeuroLens</span>
-            <span className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-              v3.0
+            <span className="font-display text-base font-semibold text-foreground">NeuroLens</span>
+            <span className="neu-inset rounded-full px-2 py-0.5 font-mono text-[10px] text-primary">
+              v4.0
             </span>
           </div>
-          <p className="truncate text-[11px] text-slate-400">Clinical MRI Screening</p>
+          <p className="truncate text-[11px] text-muted-foreground">Clinical MRI Screening</p>
         </div>
       </div>
 
       {/* Patient Profile Card */}
       {patient ? (
-        <div className="mx-3 mt-4 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+        <div className="glass-card mx-3.5 mt-4 rounded-2xl p-3">
           <div className="flex items-center gap-2.5">
-            <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-blue-600 text-xs font-semibold text-white">
+            <div className="neu-btn-primary flex size-8 shrink-0 items-center justify-center rounded-xl text-xs font-semibold">
               {initials}
             </div>
             <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-medium text-slate-100">{patient.name}</p>
-              <p className="truncate text-[11px] text-slate-400">{patient.email}</p>
+              <p className="truncate text-sm font-medium text-foreground">{patient.name}</p>
+              <p className="truncate text-[11px] text-muted-foreground">{patient.email}</p>
             </div>
             <button
               type="button"
               title="Sign out"
               onClick={onSignOut}
-              className="rounded-md p-1.5 text-slate-400 transition hover:bg-white/10 hover:text-white"
+              className="neu-btn-soft rounded-lg p-1.5 text-muted-foreground transition hover:text-foreground"
             >
               <LogOut className="size-3.5" />
             </button>
@@ -92,7 +92,7 @@ export function SidebarNav({
       ) : null}
 
       {/* Navigation Links */}
-      <nav className="flex-1 space-y-1 overflow-y-auto px-3 py-4">
+      <nav className="flex-1 space-y-2 overflow-y-auto px-3.5 py-5">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon
           const isCurrent = activeView === item.id
@@ -105,17 +105,22 @@ export function SidebarNav({
               onClick={() => onSelectView(item.id)}
               aria-current={isCurrent ? 'page' : undefined}
               className={cn(
-                'flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors',
+                'flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left transition-all',
                 isCurrent
-                  ? 'border border-white/12 bg-white/[0.09] text-white'
-                  : 'border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-100',
+                  ? 'neu-inset text-primary'
+                  : 'border border-transparent text-muted-foreground hover:bg-surface-raised/80 hover:text-foreground',
                 isDimmed && !isCurrent && 'opacity-55',
               )}
             >
-              <Icon className={cn('size-4 shrink-0', isCurrent ? 'text-blue-400' : 'text-slate-400')} aria-hidden />
+              <Icon
+                className={cn('size-4 shrink-0', isCurrent ? 'text-primary' : 'text-muted-foreground')}
+                aria-hidden
+              />
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium">{item.label}</p>
-                <p className="truncate text-[11px] text-slate-500">{item.hint}</p>
+                <p className={cn('truncate text-sm', isCurrent ? 'font-semibold text-foreground' : 'font-medium')}>
+                  {item.label}
+                </p>
+                <p className="truncate text-[11px] text-muted-foreground">{item.hint}</p>
               </div>
             </button>
           )
@@ -123,15 +128,15 @@ export function SidebarNav({
       </nav>
 
       {/* Bottom Clinical Quick Notice */}
-      <div className="m-3 rounded-xl border border-white/10 bg-white/[0.03] p-3.5">
-        <p className="text-xs font-medium text-slate-200">Specialist Consultation</p>
-        <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+      <div className="glass-card m-3.5 rounded-2xl p-4">
+        <p className="font-display text-sm font-semibold text-foreground">Specialist Consultation</p>
+        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
           Locate nearby neurology hospitals and direct phone numbers using live GPS.
         </p>
         <button
           type="button"
           onClick={() => onSelectView('doctors')}
-          className="mt-2.5 w-full rounded-lg border border-white/12 bg-white/[0.06] py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/[0.12]"
+          className="neu-btn-soft mt-3 w-full rounded-xl py-2 text-xs font-semibold text-primary transition"
         >
           Find Nearby Doctors
         </button>

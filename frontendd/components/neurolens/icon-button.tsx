@@ -17,7 +17,7 @@ export function IconButton({ label, onClick, disabled = false, autoFocus = false
       autoFocus={autoFocus}
       disabled={disabled}
       onClick={onClick}
-      className="grid size-10 place-items-center rounded-lg border border-border bg-surface text-foreground transition-colors hover:border-border-strong hover:bg-surface-raised disabled:pointer-events-none disabled:opacity-40"
+      className="neu-btn-soft grid size-9 place-items-center rounded-xl text-primary transition disabled:pointer-events-none disabled:opacity-40"
     >
       {children}
     </button>
